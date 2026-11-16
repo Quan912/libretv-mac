@@ -4,6 +4,9 @@ import { useEffect, useRef, useState } from 'react';
 import Artplayer from 'artplayer';
 import Hls, { type HlsConfig } from 'hls.js';
 import { Spinner } from './states';
+import { prefersTouchPointer } from '@/lib/touch-pointer';
+import { ART_DEFAULT_CONTROL_HIDE_MS, TOUCH_CONTROL_HIDE_MS } from '@/lib/control-hide';
+import { attachVolumeBoost, type VolumeBoostHandle } from '@/lib/volume-boost';
 
 /**
  * 直播播放器：与点播 player-shell 完全独立。
@@ -19,6 +22,9 @@ import { Spinner } from './states';
 const STREAM_PROXY_PREFIX = '/api/live/stream';
 /** 代理地址（查询串形式：路径里的 %2F 会被 EdgeOne 等网关归一化，查询串不受影响） */
 const STREAM_PROXY_BASE = '/api/live/stream?url=';
+
+/** 桌面端直播控制栏停留多久后收起（毫秒）：触屏走常驻策略 */
+const LIVE_DESKTOP_CONTROL_HIDE_MS = 5000;
 
 export function isFlvUrl(url: string): boolean {
   return /\.flv(\?|$)/i.test(url);
@@ -46,9 +52,11 @@ interface LivePlayerProps {
   /** 上一台/下一台：传入时注册为播放器控制条按钮（全屏内也可操作） */
   onPrevChannel?: () => void;
   onNextChannel?: () => void;
+  /** 音量放大（Web Audio 增益链）：默认关闭，关闭时完全不接入音频链路 */
+  volumeBoost: boolean;
 }
 
-export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePlayerProps) {
+export function LivePlayer({ url, title, onPrevChannel, onNextChannel, volumeBoost }: LivePlayerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const artRef = useRef<any>(null);
@@ -66,6 +74,11 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
   const [osdTitle, setOsdTitle] = useState('');
   const osdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** 音量放大句柄（换台销毁播放器时释放）；用 ref 才能在设置变化时被另一个 effect 操作 */
+  const volumeBoostRef = useRef<VolumeBoostHandle | null>(null);
+  // 创建实例的 effect 不依赖 volumeBoost（换台才重建），起播回调靠这个 ref 读最新设置
+  const volumeBoostSettingRef = useRef(volumeBoost);
+  volumeBoostSettingRef.current = volumeBoost;
 
   // url 变化即换台：显示频道名 2.5s
   useEffect(() => {
@@ -88,10 +101,6 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
     if (!containerRef.current || !url) return;
     setError('');
     setLoading(true);
-
-    // 直播原生控制栏隐藏时长：停留 5 秒后才收起，留足操作时间。
-    const previousControlHideTime = Artplayer.CONTROL_HIDE_TIME;
-    Artplayer.CONTROL_HIDE_TIME = 5000;
     setShowPoster(true);
 
     let playbackStarted = false;
@@ -294,6 +303,11 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
         click: () => onNextChannel(),
       });
     }
+    // 触屏没有 hover，自动隐藏会让直播控制栏（上一台/下一台）点不到（issue #937）：触屏常驻；
+    // 桌面停留 5 秒后才收起，留足操作时间。
+    const touchPointer = prefersTouchPointer();
+    Artplayer.CONTROL_HIDE_TIME = touchPointer ? TOUCH_CONTROL_HIDE_MS : LIVE_DESKTOP_CONTROL_HIDE_MS;
+
     const art = new Artplayer({
       container: containerRef.current,
       url,
@@ -345,6 +359,11 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
       setLoading(false);
       setShowPoster(false);
       setError('');
+      // 音量放大：起播后（src 已就绪）才挂增益图。默认关闭时完全不接入；
+      // 跨域直连流会自动跳过，代理/hls.js 的 blob: 源可安全放大；失败一律原样播放。
+      if (volumeBoostSettingRef.current && !volumeBoostRef.current) {
+        volumeBoostRef.current = attachVolumeBoost(art.video);
+      }
     });
     art.on('video:error', () => {
       // mpegts 走自身 ERROR 事件；这里兜底其它未知错误
@@ -359,14 +378,9 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
     });
 
     // —— 触屏设备：点击画面只唤出控制栏，不再点一下把它收回去（避免闪开关） ——
-    // 控制栏由原生 5 秒计时自动收起；双击全屏保持不变。
+    // 触屏常驻，双击全屏保持不变；桌面走原生鼠标悬停/离开逻辑。
     const el = containerRef.current;
     const CONTROL_SELECTOR = '.art-controls, .art-settings, .art-progress, .art-volume, .art-layers, button, a, input';
-    const isTouchDevice =
-      typeof window !== 'undefined' &&
-      (window.matchMedia?.('(pointer: coarse)').matches ||
-        'ontouchstart' in window ||
-        navigator.maxTouchPoints > 0);
     const onTouchTapShowControls = (e: Event) => {
       const target = e.target as HTMLElement | null;
       if (target?.closest?.(CONTROL_SELECTOR)) {
@@ -374,11 +388,11 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
       }
       art.controls.show = true;
     };
-    // 在控制栏等控件上触摸/拖动时，重置原生 5 秒隐藏计时，避免操作中途控制栏收起。
+    // 在控制栏等控件上触摸/拖动时，重新唤出控制栏，避免操作中途收起。
     const onControlTouchActivity = () => {
       art.controls.show = true;
     };
-    if (isTouchDevice) {
+    if (touchPointer) {
       el?.addEventListener('click', onTouchTapShowControls);
       el?.addEventListener('touchstart', onControlTouchActivity, { passive: true });
       el?.addEventListener('touchmove', onControlTouchActivity, { passive: true });
@@ -395,19 +409,36 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
       disposed = true;
       clearTimeout(startTimer);
       if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
-      if (isTouchDevice) {
+      if (touchPointer) {
         el?.removeEventListener('click', onTouchTapShowControls);
         el?.removeEventListener('touchstart', onControlTouchActivity);
         el?.removeEventListener('touchmove', onControlTouchActivity);
       }
       cleanupEngines();
-      Artplayer.CONTROL_HIDE_TIME = previousControlHideTime;
+      volumeBoostRef.current?.dispose();
+      volumeBoostRef.current = null;
       art.destroy();
       artRef.current = null;
+      // CONTROL_HIDE_TIME 是全局 static：恢复库默认值，避免泄漏到后续挂载的其它播放器
+      Artplayer.CONTROL_HIDE_TIME = ART_DEFAULT_CONTROL_HIDE_MS;
       destroyed = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [url, retryNonce, onPrevChannel, onNextChannel]);
+
+  // —— 音量放大开关：播放中改设置即时生效，不必等重新起播 ——
+  // 关闭走「单位增益直通」而不是拆链：createMediaElementSource 之后元素输出只走
+  // 音频图，拆链会永久静音且无法恢复直连，所以只旁路增益与限幅。
+  useEffect(() => {
+    const video = artRef.current?.video as HTMLVideoElement | undefined;
+    if (!video) return;
+    if (volumeBoost) {
+      volumeBoostRef.current = attachVolumeBoost(video) ?? volumeBoostRef.current;
+      volumeBoostRef.current?.setBoost(true);
+    } else {
+      volumeBoostRef.current?.setBoost(false);
+    }
+  }, [volumeBoost]);
 
   return (
     <div className="relative w-full h-full">
