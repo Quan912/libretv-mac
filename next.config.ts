@@ -20,6 +20,8 @@ const nextConfig: NextConfig = {
   output: process.env.DOCKER_BUILD === '1' ? 'standalone' : undefined,
   reactStrictMode: true,
   env: { APP_VERSION: readAppVersion() },
+  // 关闭开发模式下左下角的 Next.js 悬浮指示器（Route / Turbopack 那个 "N" 球），避免遮挡界面
+  devIndicators: false,
   // 采集站/豆瓣等上游地址在运行时由用户配置，构建期无法枚举，关闭图片优化改用 <img>
   images: { unoptimized: true },
 };

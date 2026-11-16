@@ -11,6 +11,7 @@ import {
   getNextEpisodePrefetcher,
 } from '@/lib/video-prefetcher';
 import { loadCacheSettings } from '@/lib/video-cache';
+import { attachProgressPreview, type ProgressPreviewHandle } from '@/lib/progress-preview';
 import { formatTime } from '@/lib/utils';
 
 /**
@@ -307,9 +308,10 @@ export function PlayerShell({
   useEffect(() => {
     if (!containerRef.current || !propsRef.current.url) return;
     const initialUrl = propsRef.current.url;
-    // ArtPlayer 默认 3 秒才隐藏控制栏；播放器失去鼠标悬停后缩短为 0.8 秒。
+    // 控制栏不再自动隐藏：只由「鼠标移动/触摸画面」唤出，「点击空白处」手动收起。
+    // 这里把原生隐藏计时拉到极大值，等价于关闭 ArtPlayer 内部的自动收起。
     const previousControlHideTime = Artplayer.CONTROL_HIDE_TIME;
-    Artplayer.CONTROL_HIDE_TIME = 800;
+    Artplayer.CONTROL_HIDE_TIME = Number.MAX_SAFE_INTEGER;
 
     // 初始化每集状态
     mediaHealthyRef.current = true;
@@ -336,6 +338,8 @@ export function PlayerShell({
       fullscreen: true,
       fullscreenWeb: true,
       miniProgressBar: true,
+      // 移动端显示锁屏按钮，锁定后触摸不响应滑动/点按，避免看片时误触
+      lock: true,
       mutex: true,
       backdrop: true,
       playsInline: true,
@@ -470,24 +474,60 @@ export function PlayerShell({
     let originalRate = 1.0;
     const el = containerRef.current;
 
-    // 全屏时播放器覆盖整个视口，无法依赖 mouseleave 判断“移出播放器”。
-    // 改为按鼠标活动计时：停止移动后快速收起控制栏，移动时立即显示。
-    let controlHideTimer: ReturnType<typeof setTimeout> | null = null;
+    // —— 控制栏显隐：不自动收起 ——
+    // 鼠标移动 / 触摸画面时唤出；收起靠「点击空白处」手动切换，或鼠标移出播放器。
+    const CONTROL_SELECTOR = '.art-controls, .art-settings, .art-progress, .art-volume, .art-layers, button, a, input';
+    // 用户手动收起后，鼠标轻微移动不应该把它又唤出来，否则"关不掉"
+    let controlsUserHidden = false;
     const showControlsOnPointerMove = () => {
-      art.controls.show = true;
-      if (controlHideTimer) clearTimeout(controlHideTimer);
-      controlHideTimer = setTimeout(() => {
-        if (!art.setting.show) art.controls.show = false;
-      }, 800);
+      if (controlsUserHidden) return;
+      if (!art.controls.show) art.controls.show = true;
     };
     const hideControlsOnMouseLeave = () => {
-      if (controlHideTimer) clearTimeout(controlHideTimer);
-      controlHideTimer = null;
-      art.controls.show = false;
+      if (art.controls.show) art.controls.show = false;
+      // 离开播放器后解锁：再次进入时鼠标一动就会重新显示
+      controlsUserHidden = false;
     };
     el?.addEventListener('mousemove', showControlsOnPointerMove);
     el?.addEventListener('mouseleave', hideControlsOnMouseLeave);
     showControlsOnPointerMove();
+
+    // 点击空白处切换显隐；点在控件上不干预，走原生逻辑。
+    // 用捕获阶段：先拿到点击前的状态再翻转，并拦住 ArtPlayer 原生「点击只显示」的行为。
+    const onBlankClickToggle = (e: Event) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.(CONTROL_SELECTOR)) return;
+      // .art-mask 上有「点击播放」的原生行为，不抢它的点击
+      if (target?.closest?.('.art-mask')) return;
+      e.stopPropagation();
+      if (art.controls.show) {
+        art.controls.show = false;
+        controlsUserHidden = true;
+      } else {
+        art.controls.show = true;
+        controlsUserHidden = false;
+      }
+    };
+    el?.addEventListener('click', onBlankClickToggle, true);
+
+    const isTouchDevice =
+      typeof window !== 'undefined' &&
+      (window.matchMedia?.('(pointer: coarse)').matches ||
+        'ontouchstart' in window ||
+        navigator.maxTouchPoints > 0);
+
+    // —— 进度条预览 ——
+    // 触屏：拖动时气泡跟手 + 缩略图，主视频节流跳转；
+    // 桌面：鼠标悬停/拖动时气泡跟手 + 缩略图，跳转仍走 ArtPlayer 原生逻辑。
+    let progressPreview: ProgressPreviewHandle | null = null;
+    if (el) {
+      progressPreview = attachProgressPreview({
+        art,
+        container: el,
+        getMediaUrl: () => currentMediaUrlRef.current || propsRef.current.url || '',
+        enableMouse: !isTouchDevice,
+      });
+    }
 
     const onTouchStart = (e: TouchEvent) => {
       if (art.video?.paused) return;
@@ -551,7 +591,9 @@ export function PlayerShell({
       art.video?.removeEventListener('resize', reportVideoHeight);
       el?.removeEventListener('mousemove', showControlsOnPointerMove);
       el?.removeEventListener('mouseleave', hideControlsOnMouseLeave);
-      if (controlHideTimer) clearTimeout(controlHideTimer);
+      el?.removeEventListener('click', onBlankClickToggle, true);
+      progressPreview?.dispose();
+      progressPreview = null;
       restoreCleanupRef.current?.();
       restoreCleanupRef.current = null;
       Artplayer.CONTROL_HIDE_TIME = previousControlHideTime;

@@ -125,6 +125,50 @@ body {
 .line-clamp-2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .line-clamp-3 { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 
+/* 播放器容器：触摸手势全部交给 ArtPlayer 内部接管，禁止浏览器默认双击缩放/滚动/长按选中 */
+.art-video-player {
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* 触屏拖动进度条的预览气泡：时间文字 + 画面缩略图（取不到帧时自动只显示时间） */
+.art-video-player.lp-preview-on .art-progress-tip {
+  /* 用自己的气泡替代 ArtPlayer 自带的时间提示，避免两个气泡叠在一起 */
+  display: none;
+}
+.progress-preview {
+  position: absolute;
+  z-index: 70;
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.82);
+  color: #fff;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+.progress-preview-canvas {
+  display: none;
+  width: 132px;
+  height: 74px;
+  border-radius: 4px;
+  background: #000;
+}
+.progress-preview-canvas[data-ready='1'] {
+  display: block;
+}
+.progress-preview-time {
+  font-size: 11px;
+  line-height: 1;
+  padding: 1px 3px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
 /* 播放器集数激活态 */
 .episode-active {
   background: rgb(var(--c-accent)) !important;

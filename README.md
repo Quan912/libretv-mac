@@ -203,6 +203,16 @@ npm test                            # 核心库单元测试（cms-parser / m3u8 
 npm run typecheck
 ```
 
+### macOS 一键启动
+
+在 macOS 上可将项目做成不显示终端的本地应用：
+
+```bash
+./scripts/build-macos-app.sh
+```
+
+随后双击项目根目录的 `LibreTV.app`：它会在后台以开发模式启动服务、自动打开浏览器，并监听局域网地址 `0.0.0.0:8080`，方便同一 Wi-Fi 下的手机访问。从 Dock 图标的菜单中选择「退出」会同时停止本次启动的服务。应用需保留在项目根目录；首次使用前仍需运行一次 `npm install`。
+
 测试范围、发布流程与文档结构见 [开发文档](https://libretv.is-an.org/wiki/Development.html)。
 
 ## 发布新版本

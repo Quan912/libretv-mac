@@ -88,6 +88,10 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
     if (!containerRef.current || !url) return;
     setError('');
     setLoading(true);
+
+    // 直播原生控制栏隐藏时长：停留 5 秒后才收起，留足操作时间。
+    const previousControlHideTime = Artplayer.CONTROL_HIDE_TIME;
+    Artplayer.CONTROL_HIDE_TIME = 5000;
     setShowPoster(true);
 
     let playbackStarted = false;
@@ -306,6 +310,8 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
       fullscreen: true,
       fullscreenWeb: true,
       miniProgressBar: false,
+      // 移动端显示锁屏按钮，锁定后触摸不响应滑动/点按，避免看直播时误触
+      lock: true,
       hotkey: false,
       mutex: true,
       backdrop: true,
@@ -352,6 +358,32 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
       } catch { /* 忽略 */ }
     });
 
+    // —— 触屏设备：点击画面只唤出控制栏，不再点一下把它收回去（避免闪开关） ——
+    // 控制栏由原生 5 秒计时自动收起；双击全屏保持不变。
+    const el = containerRef.current;
+    const CONTROL_SELECTOR = '.art-controls, .art-settings, .art-progress, .art-volume, .art-layers, button, a, input';
+    const isTouchDevice =
+      typeof window !== 'undefined' &&
+      (window.matchMedia?.('(pointer: coarse)').matches ||
+        'ontouchstart' in window ||
+        navigator.maxTouchPoints > 0);
+    const onTouchTapShowControls = (e: Event) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.(CONTROL_SELECTOR)) {
+        return;
+      }
+      art.controls.show = true;
+    };
+    // 在控制栏等控件上触摸/拖动时，重置原生 5 秒隐藏计时，避免操作中途控制栏收起。
+    const onControlTouchActivity = () => {
+      art.controls.show = true;
+    };
+    if (isTouchDevice) {
+      el?.addEventListener('click', onTouchTapShowControls);
+      el?.addEventListener('touchstart', onControlTouchActivity, { passive: true });
+      el?.addEventListener('touchmove', onControlTouchActivity, { passive: true });
+    }
+
     // 15s 内未起播则提示
     const startTimer = setTimeout(() => {
       if (!playbackStarted && !disposed && !destroyed) {
@@ -363,7 +395,13 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
       disposed = true;
       clearTimeout(startTimer);
       if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
+      if (isTouchDevice) {
+        el?.removeEventListener('click', onTouchTapShowControls);
+        el?.removeEventListener('touchstart', onControlTouchActivity);
+        el?.removeEventListener('touchmove', onControlTouchActivity);
+      }
       cleanupEngines();
+      Artplayer.CONTROL_HIDE_TIME = previousControlHideTime;
       art.destroy();
       artRef.current = null;
       destroyed = true;
