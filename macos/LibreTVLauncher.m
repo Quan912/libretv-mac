@@ -351,9 +351,18 @@ static const NSTimeInterval kStartupTimeout = 90.0;
   // 应用菜单
   NSMenuItem *appItem = [[NSMenuItem alloc] initWithTitle:kAppTitle action:nil keyEquivalent:@""];
   NSMenu *appMenu = [[NSMenu alloc] initWithTitle:kAppTitle];
-  [appMenu addItemWithTitle:@"在浏览器中打开" action:@selector(openInBrowser:) keyEquivalent:@"b"];
-  [appMenu addItemWithTitle:@"重新启动服务" action:@selector(restartServer:) keyEquivalent:@"R"];
-  [appMenu addItemWithTitle:@"打开配置文件夹" action:@selector(openConfigFolder:) keyEquivalent:@""];
+  // 显式指定 target：菜单动作不再依赖响应链查找，避免在没有 key window 时动作失效。
+  NSMenuItem *browserItem = [[NSMenuItem alloc] initWithTitle:@"在浏览器中打开" action:@selector(openInBrowser:) keyEquivalent:@"b"];
+  browserItem.target = self;
+  [appMenu addItem:browserItem];
+
+  NSMenuItem *restartItem = [[NSMenuItem alloc] initWithTitle:@"重新启动服务" action:@selector(restartServer:) keyEquivalent:@"R"];
+  restartItem.target = self;
+  [appMenu addItem:restartItem];
+
+  NSMenuItem *configItem = [[NSMenuItem alloc] initWithTitle:@"打开配置文件夹" action:@selector(openConfigFolder:) keyEquivalent:@""];
+  configItem.target = self;
+  [appMenu addItem:configItem];
   [appMenu addItem:NSMenuItem.separatorItem];
   [appMenu addItem:NSMenuItem.separatorItem];
   [appMenu addItemWithTitle:[NSString stringWithFormat:@"退出 %@", kAppTitle] action:@selector(terminate:) keyEquivalent:@"q"];
@@ -447,7 +456,9 @@ int main(int argc, const char *argv[]) {
   @autoreleasepool {
     NSApplication *application = NSApplication.sharedApplication;
     application.activationPolicy = NSApplicationActivationPolicyRegular;
-    LibreTVAppDelegate *delegate = [[LibreTVAppDelegate alloc] init];
+    // NSApplication.delegate 是弱引用：这里用静态变量强持有，保证菜单动作与生命周期回调始终有效。
+    static LibreTVAppDelegate *delegate = nil;
+    delegate = [[LibreTVAppDelegate alloc] init];
     application.delegate = delegate;
     [application run];
   }

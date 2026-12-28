@@ -1235,10 +1235,27 @@ function ConfigIoPanel() {
         </button>
         <label className="btn-ghost flex-1 text-xs cursor-pointer">
           导入配置
+          {/*
+            Safari / WKWebView 要求 file 控件保留「可点击的视觉区域」：
+            display:none / visibility:hidden / opacity:0 都会让选择器静默失效，
+            而桌面应用里的页面正是跑在 WKWebView 里。
+            这里用 W3C 的 visually-hidden 写法（绝对定位 + clip）而不是 display:none。
+            accept 只留扩展名，避免 Safari 遇到「扩展名 + MIME」混用时禁用整个选择器。
+          */}
           <input
             type="file"
-            accept=".json,application/json"
-            className="hidden"
+            accept=".json"
+            style={{
+              position: 'absolute',
+              width: 1,
+              height: 1,
+              padding: 0,
+              margin: -1,
+              overflow: 'hidden',
+              clip: 'rect(0 0 0 0)',
+              whiteSpace: 'nowrap',
+              border: 0,
+            }}
             onChange={(e) => {
               const f = e.target.files?.[0];
               if (f) void pickImport(f);
