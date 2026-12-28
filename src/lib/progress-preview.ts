@@ -7,16 +7,16 @@ import { formatTime } from './utils';
 /**
  * 进度条预览气泡：显示目标时间 + 该时间点画面。
  *
- * 统一取帧方式：另起一路隐藏解码器（码率封顶 720p），seek 到目标时间取单帧。
- * 主视频不动，所以：
- * - 触屏：拖动只预览，**松手才跳转**；拖动期间暂停主视频，把带宽全留给预览，出帧更快。
+ * 统一取帧方式：另起一路隐藏解码器取单帧。
+ * - 触屏：拖动只预览，**松手才跳转**；拖动期间暂停主视频，把带宽留给预览。
  * - 桌面：悬停/拖动进度条预览，跳转交给 ArtPlayer 原生逻辑。
  *
- * 为了不让预览滞后，做了三件事（业界通用做法）：
- * 1. 2 秒分桶缓存，同一区间再次经过直接命中缓存，瞬时出图；
- * 2. seek 合并：同时只允许一个 seek 在飞，新目标覆盖旧目标（latest wins）；
- * 3. seekable 门控 + 落点校验：MSE 缓冲未就绪时设 currentTime 会被夹到 0 秒，
- *    必须等 seekable 可用再 seek，落点误差过大则重试一次。
+ * 提速策略（不预读全片：聚合源没有雪碧图，全片预读等于再下一遍整片）：
+ * 1. 解码器一集之内常驻，第一次预热后不再冷启动；
+ * 2. 正片起播后后台预热解码器，并按播放头前后窗口就近补帧；
+ * 3. 触屏 4 秒一桶、就近借帧跨度加大，seek 次数减半；
+ * 4. 触屏强制最低码率档，分片更小、单次 seek 更快；
+ * 5. 分桶缓存 + seek 合并（同时只一个在飞，新目标覆盖旧的）+ seekable 门控与落点校验。
  */
 
 interface ProgressPreviewOptions {
@@ -34,18 +34,23 @@ export interface ProgressPreviewHandle {
   dispose: () => void;
 }
 
-/** 帧缓存分桶粒度（秒）：同一桶内复用同一张图 */
-const BUCKET_SEC = 2;
-/** 就近借帧的最大跨度（桶数）：只在 ±1 桶（±2 秒）内借用，跨度太大画面对不上 */
-const NEAREST_MAX_BUCKETS = 1;
+/** 桌面分桶粒度（秒） */
+const DESKTOP_BUCKET_SEC = 2;
+/** 触屏放宽到 4 秒一桶：seek 次数减半，拖动更跟手 */
+const TOUCH_BUCKET_SEC = 4;
+/** 桌面就近借帧跨度（桶数） */
+const DESKTOP_NEAREST_MAX = 1;
+/** 触屏就近借帧跨度加大，远处用相邻帧顶着 */
+const TOUCH_NEAREST_MAX = 2;
 /** 缓存上限（张）：超出后按插入顺序淘汰，避免内存无界增长 */
 const CACHE_LIMIT = 48;
-/** 预览解码器空闲多久销毁（毫秒） */
-const DECODER_IDLE_MS = 8000;
 /** 松手/移出后气泡延迟消失（毫秒） */
 const HIDE_DELAY_MS = 300;
 /** 松手后等最终帧上屏的最长时间（毫秒） */
 const FINAL_FRAME_TIMEOUT = 1200;
+/** 后台预取窗口：播放头向前 / 向后各覆盖多少秒 */
+const PREFETCH_BEFORE_SEC = 30;
+const PREFETCH_AFTER_SEC = 60;
 
 export function attachProgressPreview({
   art,
@@ -70,8 +75,12 @@ export function attachProgressPreview({
   host.appendChild(bubble);
 
   const ctx = canvas.getContext('2d');
-  /** 帧缓存：2 秒分桶的桶起点秒数 → 已画好的小图 */
+  /** 帧缓存：分桶的桶起点秒数 → 已画好的小图 */
   const frameCache = new Map<number, HTMLCanvasElement>();
+
+  // 桶粒度 / 就近借帧跨度按设备分流：触屏更粗，减少 seek 次数
+  const BUCKET_SEC = enableMouse ? DESKTOP_BUCKET_SEC : TOUCH_BUCKET_SEC;
+  const NEAREST_MAX_BUCKETS = enableMouse ? DESKTOP_NEAREST_MAX : TOUCH_NEAREST_MAX;
 
   let dragging = false;
   let hovering = false;
@@ -86,7 +95,6 @@ export function attachProgressPreview({
   let hideWhenReady: number | null = null;
 
   let hideTimer: ReturnType<typeof setTimeout> | null = null;
-  let teardownTimer: ReturnType<typeof setTimeout> | null = null;
 
   // —— 隐藏解码器 ——
   let decoder: HTMLVideoElement | null = null;
@@ -97,6 +105,10 @@ export function attachProgressPreview({
   let pendingBucket: number | null = null;
   let requestedBucket = 0;
   let seekRetried = false;
+
+  // —— 后台就近预取：起播后按播放头窗口顺序补帧，不预读全片 ——
+  let prefetchStarted = false;
+  let prefetchQueue: number[] = [];
 
   const progressEl = (): HTMLElement | undefined => art?.template?.$progress as HTMLElement | undefined;
   const bucketOf = (time: number): number => Math.floor(Math.max(time, 0) / BUCKET_SEC) * BUCKET_SEC;
@@ -179,10 +191,6 @@ export function attachProgressPreview({
   // ————————————————— 隐藏解码器 —————————————————
 
   function destroyDecoder() {
-    if (teardownTimer) {
-      clearTimeout(teardownTimer);
-      teardownTimer = null;
-    }
     if (decoderHls) {
       try { decoderHls.destroy(); } catch { /* 忽略 */ }
       decoderHls = null;
@@ -240,20 +248,27 @@ export function attachProgressPreview({
     });
     decoderHls = hls;
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
-      // 不取最高码率：优先选不高于 720p 的最高档，没有则退最低档。
-      // 顶档分片过大，每次 seek 都要多拉几 MB，手机上必卡。
       const levels = hls.levels ?? [];
       if (levels.length > 0) {
-        let best = -1;
-        let bestHeight = -1;
-        for (let i = 0; i < levels.length; i += 1) {
-          const height = levels[i]?.height ?? 0;
-          if (height > 0 && height <= 720 && height > bestHeight) {
-            best = i;
-            bestHeight = height;
+        let best = 0;
+        if (enableMouse) {
+          // 桌面：优先选不高于 720p 的最高档，没有则退最低档。
+          let bestHeight = -1;
+          for (let i = 0; i < levels.length; i += 1) {
+            const height = levels[i]?.height ?? 0;
+            if (height > 0 && height <= 720 && height > bestHeight) {
+              best = i;
+              bestHeight = height;
+            }
           }
-        }
-        if (best < 0) {
+          if (bestHeight < 0) {
+            best = 0;
+            for (let i = 1; i < levels.length; i += 1) {
+              if ((levels[i]?.bitrate ?? 0) < (levels[best]?.bitrate ?? 0)) best = i;
+            }
+          }
+        } else {
+          // 触屏：强制最低码率档，分片最小、单次 seek 最快，避免手机上拉几 MB 才出帧
           best = 0;
           for (let i = 1; i < levels.length; i += 1) {
             if ((levels[i]?.bitrate ?? 0) < (levels[best]?.bitrate ?? 0)) best = i;
@@ -266,6 +281,7 @@ export function attachProgressPreview({
       const next = pendingBucket;
       pendingBucket = null;
       if (next != null) requestThumb(next);
+      else pumpPrefetch();
     });
     hls.on(Hls.Events.ERROR, (_evt, data) => {
       // 取帧失败（源不可用/跨域）：降级为只显示时间，不影响播放
@@ -309,6 +325,7 @@ export function attachProgressPreview({
     const next = pendingBucket;
     pendingBucket = null;
     if (next != null) requestThumb(next);
+    else pumpPrefetch();
   }
 
   /** seek 合并：同时只允许一个 seek 在飞，新目标覆盖旧目标（latest wins） */
@@ -341,6 +358,41 @@ export function attachProgressPreview({
     }
   }
 
+  // ————————————————— 后台就近预取 —————————————————
+
+  /** 按当前播放头重建窗口内未缓存的桶，离播放头近的优先 */
+  function rebuildPrefetchQueue() {
+    if (!prefetchStarted) return;
+    const main = mainVideo();
+    const now = main?.currentTime ?? 0;
+    const duration = Number(art.duration) || 0;
+    if (duration <= 0) return;
+    const lo = Math.max(0, now - PREFETCH_BEFORE_SEC);
+    const hi = Math.min(duration, now + PREFETCH_AFTER_SEC);
+    const buckets: number[] = [];
+    for (let t = lo; t <= hi; t += BUCKET_SEC) {
+      const b = bucketOf(t);
+      if (!frameCache.has(b)) buckets.push(b);
+    }
+    buckets.sort((a, b) => Math.abs(a - now) - Math.abs(b - now));
+    prefetchQueue = buckets;
+  }
+
+  /** 解码器空闲且正片在播时，从队列取下一个未缓存桶补帧；交互期间不抢解码器 */
+  function pumpPrefetch() {
+    if (dragging || hovering || mouseDragging) return;
+    const main = mainVideo();
+    if (!main || main.paused) return;
+    if (!decoderReady || decoderSeeking) return;
+    if (prefetchQueue.length === 0) rebuildPrefetchQueue();
+    let bucket = prefetchQueue.shift();
+    while (bucket != null && frameCache.has(bucket)) {
+      bucket = prefetchQueue.shift();
+    }
+    if (bucket == null) return;
+    requestThumb(bucket);
+  }
+
   // ————————————————— 气泡定位与显隐 —————————————————
 
   function positionBubble(clientX: number) {
@@ -357,7 +409,6 @@ export function attachProgressPreview({
 
   function showBubble() {
     if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
-    if (teardownTimer) { clearTimeout(teardownTimer); teardownTimer = null; }
     bubble.style.display = 'flex';
   }
 
@@ -365,7 +416,7 @@ export function attachProgressPreview({
     if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
     hideWhenReady = null;
     bubble.style.display = 'none';
-    teardownTimer = setTimeout(destroyDecoder, DECODER_IDLE_MS);
+    // 解码器保留常驻：下一次拖动不再冷启动；只在组件卸载 / 换集时销毁
   }
 
   function hideBubbleSoon() {
@@ -374,7 +425,6 @@ export function attachProgressPreview({
       if (!dragging && !hovering) {
         hideWhenReady = null;
         bubble.style.display = 'none';
-        teardownTimer = setTimeout(destroyDecoder, DECODER_IDLE_MS);
       }
     }, HIDE_DELAY_MS);
   }
@@ -460,24 +510,16 @@ export function attachProgressPreview({
 
   function onMouseMove(event: MouseEvent) {
     if (!enableMouse || dragging || mouseDragging) return;
-    // 控制栏收起时进度条被平移出画面，此时不弹气泡
-    if (!art.controls.show) return;
     const progress = progressEl();
-    if (!progress) return;
-    const barBox = progress.getBoundingClientRect();
-    // 只有鼠标真正落在进度条上（含上下少量容差）才预览，视频画面其它区域不弹气泡
-    const inside =
-      event.clientX >= barBox.left - 2 &&
-      event.clientX <= barBox.right + 2 &&
-      event.clientY >= barBox.top - 12 &&
-      event.clientY <= barBox.bottom + 12;
-    if (!inside) {
+    // 音量浮层会横跨时间轴，坐标重叠时以浏览器实际命中的控件为准。
+    if (!art.controls.show || event.buttons !== 0 || !progress ||
+        !(event.target instanceof Node) || !progress.contains(event.target)) {
       hovering = false;
-      hideBubbleSoon();
+      finishHide();
       return;
     }
     hovering = true;
-    barRect = barBox;
+    barRect = progress.getBoundingClientRect();
     hostRect = host.getBoundingClientRect();
     showBubble();
     ensureDecoder();
@@ -487,7 +529,7 @@ export function attachProgressPreview({
   function onMouseLeave() {
     if (!enableMouse || mouseDragging) return;
     hovering = false;
-    hideBubbleSoon();
+    finishHide();
   }
 
   // 桌面拖动：按下后鼠标会滑出进度条，靠 document 上的移动事件维持气泡
@@ -517,6 +559,20 @@ export function attachProgressPreview({
     hideBubbleSoon();
   }
 
+  // —— 正片起播后：后台预热解码器，并按播放头窗口就近补帧 ——
+  const mainEl = mainVideo();
+  const onMainPlaying = () => {
+    prefetchStarted = true;
+    ensureDecoder();
+    rebuildPrefetchQueue();
+    pumpPrefetch();
+  };
+  const onMainTimeUpdate = () => {
+    if (!dragging && !hovering && !mouseDragging) rebuildPrefetchQueue();
+  };
+  mainEl?.addEventListener('playing', onMainPlaying);
+  mainEl?.addEventListener('timeupdate', onMainTimeUpdate);
+
   host.addEventListener('touchstart', onTouchStart, { capture: true, passive: false });
   host.addEventListener('touchmove', onTouchMove, { capture: true, passive: false });
   host.addEventListener('touchend', onTouchEnd, true);
@@ -531,11 +587,10 @@ export function attachProgressPreview({
 
   return {
     dispose() {
-      [hideTimer, teardownTimer].forEach((timer) => {
-        if (timer) clearTimeout(timer);
-      });
+      if (hideTimer) clearTimeout(hideTimer);
       hideTimer = null;
-      teardownTimer = null;
+      mainEl?.removeEventListener('playing', onMainPlaying);
+      mainEl?.removeEventListener('timeupdate', onMainTimeUpdate);
       host.removeEventListener('touchstart', onTouchStart, true);
       host.removeEventListener('touchmove', onTouchMove, true);
       host.removeEventListener('touchend', onTouchEnd, true);

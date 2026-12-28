@@ -14,6 +14,7 @@ import { addSearchHistory } from '@/lib/db';
 import { copyToClipboard } from '@/lib/clipboard';
 import { EmptyState, ErrorState, LoadingState } from './states';
 import { useFocusTrap } from './use-focus-trap';
+import { SaveFilmButton } from './film-library';
 import { Icon } from './icon';
 
 /**
@@ -196,6 +197,11 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
                 </div>
               </div>
 
+              <div className="mb-3">
+                <SaveFilmButton film={{ sourceKey: item.sourceKey, vodId: item.vodId, title: item.name,
+                  sourceUrl: resolveSource(store, item.sourceKey)?.url ?? item.sourceUrl,
+                  detail: resolveSource(store, item.sourceKey)?.detail, total: episodes.length }} />
+              </div>
               {episodes.length > 0 ? (
                 <>
                   <div className="flex flex-wrap items-center justify-between gap-2 mb-3">

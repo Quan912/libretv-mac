@@ -165,18 +165,7 @@ function HistoryItem({ item }: { item: HistoryEntry }) {
         action: {
           label: '撤销',
           onClick: () => {
-            void upsertHistory({
-              sourceKey: item.sourceKey,
-              sourceUrl: item.sourceUrl,
-              vodId: item.vodId,
-              title: item.title,
-              pic: item.pic,
-              episodeIndex: item.episodeIndex,
-              totalEpisodes: item.totalEpisodes,
-              playbackPosition: item.playbackPosition,
-              duration: item.duration,
-              timestamp: item.timestamp,
-            }).then(() => toast('已恢复', 'success'));
+            void upsertHistory(item).then(() => toast('已恢复', 'success'));
           },
         },
       });

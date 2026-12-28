@@ -10,7 +10,7 @@
  * 记忆音量全部照常工作，无需改动 ArtPlayer 或任何播放器代码路径。
  *
  * 保守设计（对应「别把框架弄坏」）：
- * - 默认不接入：设置项 `volumeBoost` 关闭时完全不碰音频链路，全站响度与旧版一致。
+ * - 默认不接入：仅在开启音量放大或触屏设备需要增益调节音量时接入。
  *   放大对**所有音量档位**都是相乘的（10% 也会变 18%），所以必须由用户显式开启。
  * - 纯附加模块，不修改播放器本身；任何异常都回退到「原样播放」。
  * - 只在资源 CORS 安全时接入。跨域且未开 CORS 的资源接入后浏览器会强制静音
@@ -70,6 +70,8 @@ export interface VolumeBoostHandle {
    * 关闭不能拆链（见文件头说明），否则该元素会永久静音。
    */
   setBoost(enabled: boolean): void;
+  setOutputLevel(level: number, boost: boolean): void;
+  hasAudioSignal(signal: AbortSignal): Promise<boolean>;
   /** 卸载播放器时调用：断开本元素的音频链，取消尚未完成的补挂 */
   dispose(): void;
 }
@@ -86,6 +88,7 @@ class Handle implements VolumeBoostHandle {
   disposed = false;
   /** 用户当前是否要放大；pending 里的句柄靠它决定要不要补挂 */
   wantBoost = true;
+  outputLevel = 1;
   private nodes: BoostNodes | null = null;
   constructor(
     readonly video: HTMLVideoElement,
@@ -95,6 +98,35 @@ class Handle implements VolumeBoostHandle {
     this.nodes = nodes;
     this.wire();
   }
+  async hasAudioSignal(signal: AbortSignal): Promise<boolean> {
+    const nodes = this.nodes;
+    if (!nodes || nodes.ctx.state !== 'running' || signal.aborted) return false;
+    const analyser = nodes.ctx.createAnalyser();
+    const samples = new Float32Array(analyser.fftSize);
+    // 从增益之前取样，用户上次设为零也可以检测。分析支路不连接扬声器。
+    nodes.source.connect(analyser);
+    try {
+      for (let i = 0; i < 12 && !this.disposed && !signal.aborted; i++) {
+        await new Promise(resolve => setTimeout(resolve, 80));
+        analyser.getFloatTimeDomainData(samples);
+        if (samples.some(sample => Math.abs(sample) > 0.00001)) return true;
+      }
+      return false;
+    } finally {
+      try { nodes.source.disconnect(analyser); } catch { /* 播放器可能已销毁或重新接线 */ }
+    }
+  }
+  setOutputLevel(level: number, boost: boolean) {
+    if (this.disposed) return;
+    const next = Math.min(1, Math.max(0, level));
+    const sameRoute = this.wantBoost === boost && (boost || (next === 1) === (this.outputLevel === 1));
+    this.outputLevel = next;
+    if (this.nodes && sameRoute) {
+      this.nodes.gainNode.gain.value = next * (boost ? this.gain : 1);
+      return;
+    }
+    this.setBoost(boost);
+  }
   setBoost(enabled: boolean) {
     if (this.disposed) return;
     this.wantBoost = enabled;
@@ -103,7 +135,7 @@ class Handle implements VolumeBoostHandle {
       return;
     }
     // 还没建链（suspended 待补挂）：开=回到待办并尝试 resume，关=从待办撤掉
-    if (enabled) {
+    if (enabled || this.outputLevel !== 1) {
       pending.add(this);
       bindGestures();
       resumeShared();
@@ -120,10 +152,14 @@ class Handle implements VolumeBoostHandle {
       nodes.source.disconnect();
       nodes.gainNode.disconnect();
       nodes.compressor.disconnect();
+      nodes.gainNode.gain.value = this.outputLevel * (this.wantBoost ? this.gain : 1);
       if (this.wantBoost) {
         nodes.source.connect(nodes.gainNode);
         nodes.gainNode.connect(nodes.compressor);
         nodes.compressor.connect(nodes.ctx.destination);
+      } else if (this.outputLevel !== 1) {
+        nodes.source.connect(nodes.gainNode);
+        nodes.gainNode.connect(nodes.ctx.destination);
       } else {
         nodes.source.connect(nodes.ctx.destination);
       }
@@ -172,7 +208,7 @@ function releaseGesturesIfIdle() {
   if (pending.size === 0) unbindGestures();
 }
 
-function getAudioContext(): AudioContext | null {
+export function getAudioContext(): AudioContext | null {
   if (sharedCtx && sharedCtx.state !== 'closed') return sharedCtx;
   if (typeof window === 'undefined') return null;
   const Ctor =
@@ -187,12 +223,21 @@ function getAudioContext(): AudioContext | null {
   return sharedCtx;
 }
 
+/** 在点击手势内唤醒音频，确认运行后再将视频接入增益图。 */
+export async function prepareTouchAudio(video: HTMLVideoElement): Promise<boolean> {
+  if (!isWebAudioSafeForVideo(video)) return false;
+  const ctx = getAudioContext();
+  if (!ctx) return false;
+  if (ctx.state !== 'running') await ctx.resume();
+  return ctx.state === 'running';
+}
+
 function flushPending() {
   const ctx = sharedCtx;
   if (!ctx || ctx.state !== 'running') return;
   for (const handle of Array.from(pending)) {
     pending.delete(handle);
-    if (handle.disposed || !handle.wantBoost) continue;
+    if (handle.disposed || (!handle.wantBoost && handle.outputLevel === 1)) continue;
     // 等待期间 currentSrc 可能变成不安全（如切到跨域直连），撤销以允许后续重试
     if (!isWebAudioSafeForVideo(handle.video) || !doAttach(handle, ctx)) {
       attached.delete(handle.video);

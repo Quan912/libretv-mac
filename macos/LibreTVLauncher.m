@@ -1,11 +1,12 @@
 #import <Cocoa/Cocoa.h>
+#import <signal.h>
+#import <unistd.h>
 
 @interface LibreTVAppDelegate : NSObject <NSApplicationDelegate>
 @property(nonatomic, strong) NSTask *serverTask;
 @property(nonatomic, strong) NSFileHandle *logHandle;
 @property(nonatomic, strong) NSTimer *readinessTimer;
-@property(nonatomic, assign) NSDate *startupDate;
-@property(nonatomic, assign) BOOL stoppingServer;
+@property(nonatomic, strong) NSDate *startupDate;
 @property(nonatomic, assign) BOOL browserOpenedForLaunch;
 @property(nonatomic, assign) BOOL readinessRequestInFlight;
 @end
@@ -53,9 +54,7 @@
 
 - (void)restartServer:(id)sender {
   [self stopServer];
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-    [self startServer];
-  });
+  [self startServer];
 }
 
 - (BOOL)isPortInUse {
@@ -118,20 +117,17 @@
   task.arguments = @[ nextURL.path, @"dev", @"-p", @"8080", @"--hostname", @"0.0.0.0" ];
   task.standardOutput = self.logHandle;
   task.standardError = self.logHandle;
-  self.stoppingServer = NO;
   __weak typeof(self) weakSelf = self;
   task.terminationHandler = ^(NSTask *completedTask) {
     dispatch_async(dispatch_get_main_queue(), ^{
       LibreTVAppDelegate *strongSelf = weakSelf;
-      if (!strongSelf) return;
+      if (strongSelf.serverTask != completedTask) return;
       [strongSelf.logHandle closeFile];
       strongSelf.logHandle = nil;
       strongSelf.serverTask = nil;
-      if (!strongSelf.stoppingServer) {
-        [strongSelf.readinessTimer invalidate];
-        NSString *title = completedTask.terminationStatus == 0 ? @"LibreTV 服务已停止" : @"LibreTV 服务未能启动";
-        [strongSelf showError:title detail:@"请查看 ~/Library/Logs/LibreTV/server.log；常见原因是端口被占用或 Node.js 配置异常。"];
-      }
+      [strongSelf.readinessTimer invalidate];
+      NSString *title = completedTask.terminationStatus == 0 ? @"LibreTV 服务已停止" : @"LibreTV 服务未能启动";
+      [strongSelf showError:title detail:@"请查看 ~/Library/Logs/LibreTV/server.log；常见原因是端口被占用或 Node.js 配置异常。"];
     });
   };
 
@@ -163,6 +159,7 @@
   self.readinessRequestInFlight = YES;
   NSURLSessionDataTask *request = [NSURLSession.sharedSession dataTaskWithURL:self.serverURL completionHandler:^(__unused NSData *data, NSURLResponse *response, __unused NSError *error) {
     dispatch_async(dispatch_get_main_queue(), ^{
+      if (self.readinessTimer != timer) return;
       self.readinessRequestInFlight = NO;
       if (![(NSHTTPURLResponse *)response isKindOfClass:NSHTTPURLResponse.class]) return;
       if (self.browserOpenedForLaunch) return;
@@ -178,11 +175,20 @@
   [self.readinessTimer invalidate];
   self.readinessTimer = nil;
   self.readinessRequestInFlight = NO;
-  if (self.serverTask.running) {
-    self.stoppingServer = YES;
-    [self.serverTask terminate];
-  }
+  NSTask *task = self.serverTask;
   self.serverTask = nil;
+  if (task.running) {
+    pid_t pid = task.processIdentifier;
+    // NSTask 在独立进程组中运行 Next，监听端口的是它派生的 worker。
+    BOOL ownGroup = getpgid(pid) == pid;
+    pid_t target = ownGroup ? -pid : pid;
+    kill(target, SIGTERM);
+    for (int i = 0; i < 100 && kill(target, 0) == 0; i++) usleep(20000);
+    if (kill(target, 0) == 0) kill(target, SIGKILL);
+    [task waitUntilExit];
+  }
+  [self.logHandle closeFile];
+  self.logHandle = nil;
 }
 
 - (void)showError:(NSString *)title detail:(NSString *)detail {

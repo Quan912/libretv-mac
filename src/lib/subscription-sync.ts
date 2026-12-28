@@ -23,7 +23,7 @@ export interface SubscriptionSyncResult {
   stats?: SubscriptionParseStats;
 }
 
-export async function syncSourceSubscription(rawUrl: string): Promise<SubscriptionSyncResult> {
+export async function syncSourceSubscription(rawUrl: string, initialRefreshDays?: number): Promise<SubscriptionSyncResult> {
   // 统一归一化（trim + 去尾斜杠）：与 DEFAULT_SUBSCRIPTIONS 预置地址保持同一形态，
   // 避免同一订阅地址因尾斜杠差异被存成两条订阅
   const url = normalizeSubscriptionUrl(rawUrl);
@@ -45,7 +45,7 @@ export async function syncSourceSubscription(rawUrl: string): Promise<Subscripti
     for (const s of liveSources) {
       if (importedLiveUrls.has(s.url)) store.markLiveSynced(s.url, s.name, s.epg);
     }
-    store.addSubscription(url, name);
+    store.addSubscription(url, name, initialRefreshDays);
     store.markSubscriptionSynced(url, name, { vod: vodCount, live: liveCount });
     return { name, vodCount, liveCount, stats };
   } catch (err) {

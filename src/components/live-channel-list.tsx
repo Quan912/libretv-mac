@@ -12,6 +12,7 @@ import {
 } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { cn } from '@/lib/utils';
+import { FavoriteProgram } from './live-epg-panel';
 import { SmartImage } from './smart-image';
 import { Dropdown } from './dropdown';
 import { useAppStore } from '@/lib/store';
@@ -159,7 +160,15 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
   const imageProxyMode = useAppStore((s) => s.imageProxyMode);
   const customImageProxy = useAppStore((s) => s.customImageProxy);
 
-  const [view, setView] = useState<View>('all');
+  const [pickedView, setView] = useState<View | null>(null);
+  const [smallScreen, setSmallScreen] = useState(false);
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 1023px)');
+    const sync = () => setSmallScreen(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
   const [group, setGroup] = useState<string>('');
   const [keyword, setKeyword] = useState('');
   const debouncedKeyword = useDebouncedValue(keyword, SEARCH_DEBOUNCE_MS);
@@ -189,6 +198,8 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
   }, [isProbing]);
 
   const favSet = useMemo(() => new Set(liveFavorites), [liveFavorites]);
+  const defaultFavorites = smallScreen && channels.some(c => favSet.has(c.url));
+  const view = pickedView ?? (defaultFavorites ? 'fav' : 'all');
   const recentOrder = useMemo(() => new Map(liveRecent.map((r, i) => [r.url, i] as const)), [liveRecent]);
   const normalizedKeyword = useMemo(() => normalizeForSearch(debouncedKeyword.trim()), [debouncedKeyword]);
 
@@ -643,6 +654,7 @@ const ChannelRow = memo(function ChannelRow({
               </span>
             )}
           </div>
+          {isFav && channel.epg && channel.tvgId && <FavoriteProgram epgUrl={channel.epg} tvgId={channel.tvgId} />}
           {channel.group && (
             <div className="text-[10px] text-faint truncate">{channel.group}</div>
           )}

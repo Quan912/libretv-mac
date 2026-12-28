@@ -19,23 +19,37 @@ function fmtTime(ms: number): string {
   return `${hh}:${mm}`;
 }
 
-export function LiveEpgPanel({ epgUrl, tvgId }: { epgUrl?: string; tvgId?: string }) {
+function useChannelSchedule(epgUrl?: string, tvgId?: string) {
   const [now, setNow] = useState(() => Date.now());
-  const [expandedDesc, setExpandedDesc] = useState(false);
-
-  // 30s 心跳刷新进度
+  const enabled = Boolean(epgUrl && tvgId);
   useEffect(() => {
+    if (!enabled) return;
     const timer = setInterval(() => setNow(Date.now()), 30_000);
     return () => clearInterval(timer);
-  }, []);
-
-  const enabled = Boolean(epgUrl && tvgId);
+  }, [enabled]);
   const epgQuery = useQuery({
     queryKey: ['liveEpg', epgUrl, tvgId],
     queryFn: ({ signal }) => api.liveEpg(epgUrl!, tvgId!, false, signal),
     enabled,
     staleTime: 10 * 60_000,
+    refetchInterval: 10 * 60_000,
   });
+  const programs = epgQuery.data?.programs ?? [];
+  const current = programs.find(p => p.start <= now && now < p.stop);
+  return { enabled, epgQuery, programs, current, now };
+}
+
+export function FavoriteProgram({ epgUrl, tvgId }: { epgUrl: string; tvgId: string }) {
+  const { current } = useChannelSchedule(epgUrl, tvgId);
+  if (!current) return null;
+  return <p className="truncate text-xs text-muted" title={current.title}>
+    {current.title} · {fmtTime(current.stop)} 结束
+  </p>;
+}
+
+export function LiveEpgPanel({ epgUrl, tvgId }: { epgUrl?: string; tvgId?: string }) {
+  const [expandedDesc, setExpandedDesc] = useState(false);
+  const { enabled, epgQuery, programs, current, now } = useChannelSchedule(epgUrl, tvgId);
 
   if (!enabled) {
     return (
@@ -59,9 +73,7 @@ export function LiveEpgPanel({ epgUrl, tvgId }: { epgUrl?: string; tvgId?: strin
     return <ErrorState message="节目单加载失败" onRetry={() => epgQuery.refetch()} className="!py-4" />;
   }
 
-  const data = epgQuery.data;
-  const current = data?.current;
-  const upcoming: EpgProgram[] = (data?.programs ?? []).filter((p) => p.start > now).slice(0, 5);
+  const upcoming: EpgProgram[] = programs.filter((p) => p.start > now).slice(0, 5);
 
   const progress = current ? Math.min(100, Math.max(0, ((now - current.start) / (current.stop - current.start)) * 100)) : 0;
 

@@ -64,7 +64,9 @@ const SECONDARY_TABS: Record<PrimaryTab, { id: SecondaryTab; label: string }[]> 
 
 const TAB_STORAGE_KEY = 'libretv-settings-tab';
 
-export function SourceManagerDrawer({ open, onClose }: { open: boolean; onClose: () => void }) {
+export function SourceManagerDrawer({ open, onClose, setupTab }: {
+  open: boolean; onClose: () => void; setupTab?: 'vod' | 'subs' | null;
+}) {
   const [primary, setPrimary] = useState<PrimaryTab>('sources');
   const [secondary, setSecondary] = useState<Record<PrimaryTab, SecondaryTab>>({
     sources: 'vod',
@@ -106,6 +108,12 @@ export function SourceManagerDrawer({ open, onClose }: { open: boolean; onClose:
       /* 隐私模式等无法写入时忽略 */
     }
   }, [primary, secondary]);
+
+  useEffect(() => {
+    if (!setupTab) return;
+    setPrimary('sources');
+    setSecondary(prev => ({ ...prev, sources: setupTab }));
+  }, [setupTab]);
 
   const current = secondary[primary];
 
@@ -793,21 +801,22 @@ const REFRESH_OPTIONS: DropdownOption[] = [
  * 数据源订阅 / 分享：
  * - 订阅：填入远程订阅地址（LibreTV-SourceList JSON、TVBOX 配置 JSON 或接口目录 JSON，
  *   由服务端自动识别），一次拉取点播源与直播源，可随时重新同步；
- * - 自动刷新：每个订阅可单独设周期（默认手动），到期才在打开站点时静默同步；
+ * - 自动刷新：添加时选择周期，之后仍可调整，到期才在打开站点时静默同步；
  * - 分享：把当前点播源 + 直播源导出为同格式 JSON 文件，托管到任意位置即可被他人订阅。
  */
 function SourceSubscriptions() {
   const store = useAppStore();
   const { toast } = useToast();
   const [subUrl, setSubUrl] = useState('');
+  const [newRefresh, setNewRefresh] = useState('1');
   // 每个订阅独立的同步状态，允许多个订阅并行同步（此前单值状态会串台）
   const [syncing, setSyncing] = useState<Set<string>>(new Set());
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
 
-  const sync = async (url: string) => {
+  const sync = async (url: string, initialRefreshDays?: number) => {
     setSyncing((prev) => new Set(prev).add(url));
     try {
-      const { vodCount, liveCount, stats } = await syncSourceSubscription(url);
+      const { vodCount, liveCount, stats } = await syncSourceSubscription(url, initialRefreshDays);
       // 如实说明跳过/截断情况，避免用户疑惑「配置里站点很多，为何只导入了个位数」
       const detail = describeParseStats(stats, { includeSamples: false });
       const formatLabel =
@@ -835,7 +844,7 @@ function SourceSubscriptions() {
       toast('订阅地址需以 http:// 或 https:// 开头', 'warning');
       return;
     }
-    void sync(url);
+    void sync(url, newRefresh === 'off' ? undefined : Number(newRefresh));
   };
 
   // 发布状态：进行中 + 上一次的发布结果（链接、粘贴板来源与条数）
@@ -985,7 +994,7 @@ function SourceSubscriptions() {
               className="btn-ghost btn-sm shrink-0"
               onClick={() => {
                 setSubUrl(published.url);
-                void sync(published.url);
+                void sync(published.url, newRefresh === 'off' ? undefined : Number(newRefresh));
               }}
             >
               直接订阅
@@ -1015,6 +1024,11 @@ function SourceSubscriptions() {
         >
           {syncing.size > 0 ? '同步中…' : '订阅'}
         </button>
+      </div>
+      <div className="mb-3 flex flex-wrap items-center gap-2 text-xs text-muted">
+        <span>新订阅刷新周期</span>
+        <Dropdown value={newRefresh} onChange={setNewRefresh} options={REFRESH_OPTIONS} ariaLabel="新订阅刷新周期" />
+        <span>{newRefresh === 'off' ? '手动同步时更新来源' : '打开站点时自动获取到期清单中的新来源'}</span>
       </div>
       {store.subscriptions.length === 0 ? (
         <p className="text-xs text-faint">
@@ -1214,7 +1228,7 @@ function ConfigIoPanel() {
 
   return (
     <section>
-      <SectionTitle title="配置导入导出" hint="导出/导入包含数据源、订阅与偏好设置的整机配置" />
+      <SectionTitle title="配置导入导出" hint="导出/导入数据源、订阅、偏好、片单、观看历史与分集进度" />
       <div className="flex gap-2">
         <button className="btn-ghost flex-1 text-xs" onClick={doExport}>
           导出配置
@@ -1239,7 +1253,7 @@ function ConfigIoPanel() {
         open={pending !== null}
         danger
         title="导入配置并覆盖当前数据？"
-        message={pending ? `${pending.summary}。导入后将立即刷新页面，当前设备上的配置与观看历史会被覆盖。` : undefined}
+        message={pending ? `${pending.summary}。导入后将立即刷新页面，文件中的设置将覆盖本机设置，观看历史和分集进度将按记录合并，同一条记录以备份为准。` : undefined}
         confirmLabel="导入并覆盖"
         onCancel={() => setPending(null)}
         onConfirm={confirmImport}
@@ -1279,6 +1293,11 @@ function summarizeConfig(text: string): string {
     } catch {
       /* 忽略 */
     }
+  }
+  const progressRaw = cfg.data?.episodeProgress;
+  if (typeof progressRaw === 'string') {
+    const progress = JSON.parse(progressRaw);
+    if (Array.isArray(progress)) parts.push(`${progress.length} 条分集进度`);
   }
   return parts.length > 0 ? `该文件包含 ${parts.join('、')}` : '该文件未包含可导入的数据';
 }

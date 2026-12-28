@@ -236,9 +236,7 @@ body {
  * 切集在任何情况下都还能用播放器下方的按钮。
  */
 @media (max-width: 640px) {
-  /* 竖屏空间只够放「播放 + 时间 + 设置 + 网页全屏 + 全屏」：
-     音量交给系统按键，截图与画中画在手机上很少用，一并收起，
-     保证最右侧的全屏按钮完整可见 */
+  /* 在竖屏为触控音量、时间和全屏按钮留出空间。 */
   .art-control-prev-episode,
   .art-control-next-episode,
   .art-control-volume,
@@ -261,4 +259,77 @@ body {
     width: 40px !important;
     min-width: 40px !important;
   }
+}
+
+.watch-page {
+  background: radial-gradient(ellipse at 18% 0%, rgb(var(--c-accent) / .055), transparent 50%), rgb(var(--c-page));
+}
+.watch-width { width: min(100% - 1.5rem, 94rem); margin-inline: auto; }
+.watch-layout { display: grid; align-items: start; gap: 1rem; }
+.watch-frame { border-radius: .85rem .85rem 0 0; }
+.watch-frame .art-video-player { border-radius: inherit; }
+.watch-tools { border-radius: 0 0 .85rem .85rem; }
+.watch-episodes { grid-template-columns: repeat(auto-fill, minmax(3rem, 1fr)); }
+.watch-switch {
+  appearance: none;
+  width: 2.5rem;
+  height: 1.5rem;
+  border-radius: 2rem;
+  background: rgb(var(--c-faint));
+  cursor: pointer;
+  padding: 3px;
+}
+.watch-switch::before {
+  content: '';
+  display: block;
+  width: 1.125rem;
+  height: 1.125rem;
+  border-radius: 50%;
+  background: white;
+}
+.watch-switch:checked { background: rgb(var(--c-accent)); }
+.watch-switch:checked::before { transform: translateX(1rem); background: rgb(var(--c-on-accent)); }
+@media (min-width: 640px) {
+  .watch-width { width: min(100% - 3rem, 94rem); }
+}
+@media (min-width: 1024px) {
+  .watch-layout { grid-template-columns: minmax(0, 1fr) minmax(16rem, 21rem); }
+  .watch-layout.watch-theater { grid-template-columns: minmax(0, 1fr); }
+  .watch-theater .watch-sidebar { display: none; }
+  .watch-theater .watch-frame { max-height: 78vh; width: 100%; }
+}
+
+.art-video-player .art-control-touch-volume { display: none !important; }
+@media (pointer: coarse), (max-width: 640px) {
+  .art-video-player .art-control-volume { display: none !important; }
+  .art-video-player .art-control-touch-volume {
+    display: flex !important;
+    position: relative;
+    width: 40px;
+    padding: 0;
+  }
+  .tv-volume-toggle { display: grid; width: 100%; height: 100%; place-items: center; }
+  .tv-volume-toggle.is-muted .sound-wave { opacity: .25; }
+  .tv-volume-panel:not([hidden]) {
+    position: absolute;
+    bottom: calc(100% + 10px);
+    left: -24px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 10px;
+    border-radius: 8px;
+    background: rgba(14, 19, 28, .96);
+    color: white;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .tv-volume-panel input { width: 88px; height: 40px; touch-action: none; accent-color: var(--art-theme); }
+  .tv-volume-panel output { min-width: 4ch; font-variant-numeric: tabular-nums; }
+  .tv-volume-panel button { min-width: 36px; min-height: 40px; }
+}
+@media (max-width: 380px) {
+  .live-player .art-control-time { display: none !important; }
+  .live-player .tv-volume-panel { left: -52px; }
+  .art-video-player .art-controls .art-control-time { font-size: 11px; padding-inline: 2px; }
 }

@@ -203,7 +203,25 @@ export interface SourceHealthEntry {
   timestamp: number;
 }
 
+export interface SavedFilm {
+  id: string;
+  sourceKey: string;
+  vodId: string;
+  sourceUrl?: string;
+  detail?: string;
+  title: string;
+  kind: 'want' | 'follow';
+  total: number;
+  seenTotal: number;
+  checkedAt: number;
+  savedAt: number;
+}
+
 interface AppState extends AppSettings {
+  savedFilms: SavedFilm[];
+  saveFilm: (film: SavedFilm) => void;
+  removeFilm: (id: string) => void;
+  updateFilmCount: (id: string, savedAt: number, total: number, seen: boolean) => void;
   /** 部署者通过 DEFAULT_SOURCES 环境变量预置的源（服务端下发，不持久化） */
   envSources: SourceConfig[];
   /** 已向用户展示过并自动勾选过的预置源 key（持久化：用户取消勾选后不再反复勾上） */
@@ -239,7 +257,7 @@ interface AppState extends AppSettings {
   toggleSourceSelected: (key: string) => void;
   setSelectedKeys: (keys: string[]) => void;
   setEnvSources: (list: SourceConfig[]) => void;
-  addSubscription: (url: string, name?: string) => void;
+  addSubscription: (url: string, name?: string, refreshDays?: number) => void;
   removeSubscription: (url: string) => void;
   /** 整体启用/停用某个订阅（停用只影响搜索时是否采用，不动各源的勾选状态） */
   setSubscriptionEnabled: (url: string, enabled: boolean) => void;
@@ -328,6 +346,14 @@ const persistStorage = createThrottledStorage();
 export const useAppStore = create<AppState>()(
   persist(
     (set, get) => ({
+      savedFilms: [],
+      saveFilm: (film) => set(state => ({ savedFilms: [film, ...state.savedFilms.filter(f => f.id !== film.id)] })),
+      removeFilm: (id) => set(state => ({ savedFilms: state.savedFilms.filter(f => f.id !== id) })),
+      updateFilmCount: (id, savedAt, total, seen) => set(state => ({
+        savedFilms: state.savedFilms.map(f => f.id === id && f.savedAt === savedAt
+          ? { ...f, total, checkedAt: Date.now(), seenTotal: seen ? total : Math.min(total, f.seenTotal) }
+          : f),
+      })),
       customAPIs: [],
       envSources: [],
       envKeysSeen: [],
@@ -434,9 +460,9 @@ export const useAppStore = create<AppState>()(
         });
       },
 
-      addSubscription: (url, name) => {
+      addSubscription: (url, name, refreshDays) => {
         if (get().subscriptions.some((s) => s.url === url)) return;
-        set({ subscriptions: [...get().subscriptions, { url, name }] });
+        set({ subscriptions: [...get().subscriptions, { url, name, refreshDays }] });
       },
 
       removeSubscription: (url) => {
@@ -539,8 +565,20 @@ export const useAppStore = create<AppState>()(
             return prevUrlSet.has(u) ? prevSelectedUrls.has(u) : !s.isAdult || !get().yellowFilter;
           })
           .map((s) => s.key);
+        // 订阅会调整排序或替换地址。同一序号的新源不应继承旧源的停用记录。
+        const oldHealth = get().sourceHealth;
+        const sourceHealth = { ...oldHealth };
+        const healthByUrl = new Map(prevOwned.map(s => [s.url.replace(/\/+$/, ''), oldHealth[s.key]]));
+        for (const key of Object.keys(sourceHealth)) {
+          if (keyBelongsToSubscription(key, prefix)) delete sourceHealth[key];
+        }
+        for (const s of incoming) {
+          const health = healthByUrl.get(s.url.replace(/\/+$/, ''));
+          if (health) sourceHealth[s.key] = health;
+        }
         set({
           customAPIs: [...keptCustom, ...incoming],
+          sourceHealth,
           selectedKeys: [...get().selectedKeys.filter((k) => !keyBelongsToSubscription(k, prefix)), ...toSelect],
         });
         return incoming.length;
@@ -940,6 +978,7 @@ export const useAppStore = create<AppState>()(
         liveSubscriptions: s.liveSubscriptions,
         liveSelectedUrls: s.liveSelectedUrls,
         liveFavorites: s.liveFavorites,
+        savedFilms: s.savedFilms,
         liveRecent: s.liveRecent,
         sourceHealth: s.sourceHealth,
         qualityMap: s.qualityMap,
@@ -1020,6 +1059,19 @@ export function resolveSource(
     };
   }
   return undefined;
+}
+
+/** 收藏和接力链接可能跨设备或跨订阅刷新，序号相同的源未必仍是同一个站点。 */
+export function resolveFilmSource(
+  store: Pick<AppState, 'customAPIs' | 'envSources'>,
+  key: string,
+  url?: string,
+  detail?: string,
+): SourceConfig | undefined {
+  const byKey = resolveSource(store, key);
+  if (!url || byKey?.url === url) return byKey;
+  const byAddress = [...store.customAPIs, ...store.envSources].find(source => source.url === url);
+  return byAddress ?? { key: byKey ? `shared:${url}` : key, url, detail, name: '自定义源' };
 }
 
 /**

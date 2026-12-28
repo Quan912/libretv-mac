@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import Artplayer from 'artplayer';
 import Hls, { type HlsConfig } from 'hls.js';
 
@@ -10,6 +11,8 @@ import {
   getVideoPrefetcher,
   getNextEpisodePrefetcher,
 } from '@/lib/video-prefetcher';
+import { iphoneAudioFor, watchIPhoneAudio } from '@/lib/iphone-hls-audio';
+import { installVolumeControls } from '@/lib/touch-volume';
 import { attachVolumeBoost, type VolumeBoostHandle } from '@/lib/volume-boost';
 import { CONTROL_SHOW_CLASS, syncMiniProgressBar } from '@/lib/mini-progress-bar';
 import { loadCacheSettings } from '@/lib/video-cache';
@@ -60,7 +63,6 @@ interface PlayerShellProps {
   url: string;
   title: string;
   adFilter: boolean;
-  autoplayNext: boolean;
   /** 当前剧的跳过片段标记（父级按归一化剧名查好后传入，换集/换源不变） */
   skipMark?: SkipMark;
   /**
@@ -102,7 +104,7 @@ interface PlayerShellProps {
    * 下次搜索同一部剧就能直接显示画质，不必再探测。
    */
   onQuality?: (height: number) => void;
-  /** 恢复策略判源不可用（重试耗尽/格式硬失败）时回调：父级弹出换源面板 */
+  /** 在错误提示中选择换源时打开页面的资源面板。 */
   onRequestSwitchSource?: (reason: string) => void;
   /** 控制条上的上一集 / 下一集：不在播放器里也能切集，省得回到页面按钮 */
   onPrevEpisode?: () => void;
@@ -115,7 +117,6 @@ export function PlayerShell({
   url,
   title,
   adFilter,
-  autoplayNext,
   skipMark,
   autoSkipSegments,
   volumeBoost,
@@ -145,23 +146,22 @@ export function PlayerShell({
   const volumeBoostRef = useRef<VolumeBoostHandle | null>(null);
   const [error, setError] = useState('');
   const [hint, setHint] = useState('');
-  // 起播前的品牌占位图（沿用旧版 nomedia 素材），实际开始播放后隐藏
-  const [showPoster, setShowPoster] = useState(true);
+  const [overlayHost, setOverlayHost] = useState<HTMLElement | null>(null);
   const hintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // 始终持有最新 props/回调，避免重建播放器
   const propsRef = useRef({
-    url, title, adFilter, autoplayNext, skipMark, autoSkipSegments, volumeBoost, miniProgressBar,
+    url, title, adFilter, skipMark, autoSkipSegments, volumeBoost, miniProgressBar,
     pendingStart, onPendingStart, onPlayerApi, onRecordSegment,
     episodeKey, nextUrl, nextEpisodeKey,
-    getRestorePosition, onTimeUpdate, onEnded, onPause, onQuality, onRequestSwitchSource,
+    getRestorePosition, onTimeUpdate, onEnded, onPause, onQuality,
     onPrevEpisode, onNextEpisode, hasPrevEpisode, hasNextEpisode,
   });
   propsRef.current = {
-    url, title, adFilter, autoplayNext, skipMark, autoSkipSegments, volumeBoost, miniProgressBar,
+    url, title, adFilter, skipMark, autoSkipSegments, volumeBoost, miniProgressBar,
     pendingStart, onPendingStart, onPlayerApi, onRecordSegment,
     episodeKey, nextUrl, nextEpisodeKey,
-    getRestorePosition, onTimeUpdate, onEnded, onPause, onQuality, onRequestSwitchSource,
+    getRestorePosition, onTimeUpdate, onEnded, onPause, onQuality,
     onPrevEpisode, onNextEpisode, hasPrevEpisode, hasNextEpisode,
   };
 
@@ -365,6 +365,7 @@ export function PlayerShell({
     hlsRef.current?.destroy();
     currentMediaUrlRef.current = mediaUrl;
     const hls = new Hls(buildHlsConfig());
+    watchIPhoneAudio(hls, video);
     hlsRef.current = hls;
 
     let restoreInFlight = false;
@@ -379,9 +380,10 @@ export function PlayerShell({
       restoreInFlight = true;
       try {
         const saved = (await propsRef.current.getRestorePosition?.()) ?? 0;
+        if (hlsRef.current !== hls) return;
         const currentDuration = artRef.current?.duration || video.duration || duration;
         let prefetchAnchor = video.currentTime;
-        if (saved > 10 && Number.isFinite(currentDuration) && saved < currentDuration - 2) {
+        if (saved > 0 && Number.isFinite(currentDuration) && saved < currentDuration - 2) {
           if (artRef.current) artRef.current.currentTime = saved;
           prefetchAnchor = saved;
           showHint(`已从 ${formatTime(saved)} 继续播放`);
@@ -462,15 +464,7 @@ export function PlayerShell({
           break;
         }
         case 'switch-source': {
-          // 覆盖播放开始后的场景：起播失败走 setError 遮罩；
-          // 播放中失败走回调弹换源面板（父级未提供回调时同样 setError）
-          const message = `${describeHlsError(data.type, data.details)}：${decision.reason}`;
-          if (playbackStartedRef.current) {
-            showHint(message);
-            propsRef.current.onRequestSwitchSource?.(decision.reason);
-          } else {
-            setError(`视频加载失败，${message}，请尝试其他视频源`);
-          }
+          setError(`${describeHlsError(data.type, data.details)}：${decision.reason}`);
           break;
         }
       }
@@ -492,11 +486,12 @@ export function PlayerShell({
     endedRef.current = false;
     updateSkipPrompt(null);
     setUndoSkip(null);
+    recoveryRef.current?.dispose();
     recoveryRef.current = new PlaybackRecovery();
     // 换集时清掉上一集的预取窗口，避免带宽被旧集占用
     getVideoPrefetcher().stop();
     setError('');
-    setShowPoster(true);
+    setHint('');
     const art = artRef.current;
     if (!art) return;
     setupHls(art.video, targetUrl, true);
@@ -506,11 +501,8 @@ export function PlayerShell({
   useEffect(() => {
     if (!containerRef.current || !propsRef.current.url) return;
     const initialUrl = propsRef.current.url;
-    // 控制栏不自动隐藏：触屏常驻；桌面也关闭原生自动收起，
-    // 只由鼠标移动唤出、点击空白手动切换、鼠标移出播放器收起。
-    // CONTROL_HIDE_TIME 是 static，创建后修改立即生效。
     const touchPointer = prefersTouchPointer();
-    Artplayer.CONTROL_HIDE_TIME = TOUCH_CONTROL_HIDE_MS;
+    Artplayer.CONTROL_HIDE_TIME = touchPointer ? TOUCH_CONTROL_HIDE_MS : ART_DEFAULT_CONTROL_HIDE_MS;
 
     // 初始化每集状态
     mediaHealthyRef.current = true;
@@ -528,6 +520,7 @@ export function PlayerShell({
     const art = new Artplayer({
       container: containerRef.current,
       url: initialUrl,
+      poster: '/player-poster.png',
       type: 'm3u8',
       volume: 0.8,
       autoplay: true,
@@ -552,7 +545,7 @@ export function PlayerShell({
       playsInline: true,
       airplay: true,
       hotkey: false,
-      theme: '#2563eb',
+      theme: 'rgb(var(--c-accent))',
       lang: navigator.language.toLowerCase().startsWith('zh') ? 'zh-cn' : 'en',
       moreVideoAttr: { crossOrigin: 'anonymous', playsInline: true },
       // 上/下集放在播放键右侧：换集是看剧最高频的动作，不该让用户滚回页面下方找按钮
@@ -585,6 +578,14 @@ export function PlayerShell({
       },
     });
     artRef.current = art;
+    installVolumeControls(art, () => {
+      if (!volumeBoostRef.current) {
+        volumeBoostRef.current = attachVolumeBoost(art.video);
+        volumeBoostRef.current?.setBoost(propsRef.current.volumeBoost);
+      }
+      return volumeBoostRef.current;
+    }, () => propsRef.current.volumeBoost);
+    setOverlayHost(art.template.$player);
 
     // 音量放大：起播后（src 已就绪）才挂 Web Audio 增益图，避免空 src / CORS 误判。
     // 默认关闭（设置项 volumeBoost）：不接入时完全不碰音频链路。
@@ -688,7 +689,6 @@ export function PlayerShell({
 
     art.on('video:playing', () => {
       playbackStartedRef.current = true;
-      setShowPoster(false);
       // 仅在媒体真正恢复（有分片进入 buffer）后清错误遮罩：
       // 否则「视频轨挂了、音频轨先播出来」时会清掉遮罩，留下黑屏假死态
       if (mediaHealthyRef.current) setError('');
@@ -708,7 +708,7 @@ export function PlayerShell({
     });
     art.on('video:timeupdate', () => {
       const now = Date.now();
-      if (now - lastSave > 5000) {
+      if (!endedRef.current && restoredRef.current && now - lastSave > 5000) {
         lastSave = now;
         propsRef.current.onTimeUpdate?.(art.currentTime, art.duration);
       }
@@ -805,35 +805,45 @@ export function PlayerShell({
 
     // —— 键盘快捷键（旧版 hotkey:false + 自定义逻辑的移植） ——
     const shortcuts = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement;
-      // 输入框或按钮获得焦点时不劫持按键：否则空格会吞掉按钮的默认激活
-      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.closest('button')) return;
+      const target = e.target;
+      if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (document.querySelector('[aria-modal="true"]')) return;
+      if (target instanceof Element && target.closest('input, textarea, select, button, a, summary, [contenteditable="true"], [role="dialog"]')) return;
       const current = artRef.current;
-      if (!current) return;
-      if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); return; } // 由父层处理集数切换
-      if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); return; }
-      switch (e.key) {
-        case 'ArrowLeft':
-          if (current.currentTime > 5) { current.currentTime -= 5; showHint('快退 5s'); e.preventDefault(); }
+      if (!current || (e.repeat && !e.key.startsWith('Arrow'))) return;
+      switch (e.key.toLowerCase()) {
+        case 'arrowleft': case 'arrowright': case 'j': case 'l': {
+          if (!Number.isFinite(current.duration) || current.duration <= 0) break;
+          const key = e.key.toLowerCase();
+          const step = key.length === 1 ? 10 : 5;
+          const offset = key === 'arrowleft' || key === 'j' ? -step : step;
+          const time = Math.max(0, Math.min(current.duration, current.currentTime + offset));
+          if (skipTo(time)) showHint(`${offset > 0 ? '快进' : '快退'} · ${formatTime(time)}`);
+          e.preventDefault();
           break;
-        case 'ArrowRight':
-          if (current.duration - current.currentTime > 5) { current.currentTime += 5; showHint('快进 5s'); e.preventDefault(); }
+        }
+        case 'arrowup': case 'arrowdown':
+          current.volume = Math.max(0, Math.min(1, current.volume + (e.key === 'ArrowUp' ? 0.1 : -0.1)));
+          if (current.volume > 0) current.muted = false;
+          showHint(`音量 ${Math.round(current.volume * 100)}%`);
+          e.preventDefault();
           break;
-        case 'ArrowUp':
-          if (current.volume < 1) { current.volume = Math.min(1, current.volume + 0.1); showHint(`音量 ${Math.round(current.volume * 100)}%`); e.preventDefault(); }
+        case 'm':
+          current.muted = !current.muted;
+          showHint(current.muted ? '已静音' : '已恢复声音');
+          e.preventDefault();
           break;
-        case 'ArrowDown':
-          if (current.volume > 0) { current.volume = Math.max(0, current.volume - 0.1); showHint(`音量 ${Math.round(current.volume * 100)}%`); e.preventDefault(); }
+        case ' ': case 'k':
+          if (current.video.paused) void current.play().catch(() => {});
+          else current.pause();
+          e.preventDefault();
           break;
-        case ' ':
-          current.toggle(); showHint('播放/暂停'); e.preventDefault();
-          break;
-        case 'f': case 'F':
+        case 'f':
           current.fullscreen = !current.fullscreen; e.preventDefault();
           break;
         // 标记类快捷键一律要求 Shift：这几键会直接写盘并影响整部剧，
         // 单键太容易误触（误记片头 = 之后每集都被跳过一大段）
-        case 'i': case 'I':
+        case 'i':
           if (!e.shiftKey) break;
           propsRef.current.onRecordSegment?.({
             type: 'opening',
@@ -842,7 +852,7 @@ export function PlayerShell({
           });
           e.preventDefault();
           break;
-        case 'o': case 'O':
+        case 'o':
           if (!e.shiftKey) break;
           propsRef.current.onRecordSegment?.({
             type: 'ending',
@@ -851,13 +861,13 @@ export function PlayerShell({
           });
           e.preventDefault();
           break;
-        case 's': case 'S':
+        case 's':
           if (!e.shiftKey) break;
           propsRef.current.onPendingStart(round1(current.currentTime));
           showHint('片段起点已记录，播放到终点后按 Shift+E');
           e.preventDefault();
           break;
-        case 'e': case 'E': {
+        case 'e': {
           if (!e.shiftKey) break;
           const start = propsRef.current.pendingStart;
           if (start === null) {
@@ -880,47 +890,7 @@ export function PlayerShell({
     let originalRate = 1.0;
     const el = containerRef.current;
 
-    // —— 控制栏显隐：不自动收起 ——
-    // 鼠标移动 / 触摸画面时唤出；收起靠「点击空白处」手动切换，或鼠标移出播放器。
-    const CONTROL_SELECTOR = '.art-controls, .art-settings, .art-progress, .art-volume, .art-layers, button, a, input';
-    // 用户手动收起后，鼠标轻微移动不应该把它又唤出来，否则"关不掉"
-    let controlsUserHidden = false;
-    const showControlsOnPointerMove = () => {
-      if (controlsUserHidden) return;
-      if (!art.controls.show) art.controls.show = true;
-    };
-    const hideControlsOnMouseLeave = () => {
-      if (art.controls.show) art.controls.show = false;
-      // 离开播放器后解锁：再次进入时鼠标一动就会重新显示
-      controlsUserHidden = false;
-    };
-    // 触屏不监听 mousemove/mouseleave，也跳过初始显示：iOS 点按视频的合成事件
-    // 序列是 mousemove → click，若 mousemove 先把 show 置 true，紧跟的 ArtPlayer
-    // click toggle 会把它翻回 false——控制栏「闪一下即隐」，正是 issue #937 的病灶
-    if (!touchPointer) {
-      el?.addEventListener('mousemove', showControlsOnPointerMove);
-      el?.addEventListener('mouseleave', hideControlsOnMouseLeave);
-      showControlsOnPointerMove();
-    }
-
-    // 点击空白处切换显隐；点在控件上不干预，走原生逻辑。
-    // 用捕获阶段：先拿到点击前的状态再翻转，并拦住 ArtPlayer 原生「点击只显示」的行为。
-    const onBlankClickToggle = (e: Event) => {
-      const target = e.target as HTMLElement | null;
-      if (target?.closest?.(CONTROL_SELECTOR)) return;
-      // .art-mask 上有「点击播放」的原生行为，不抢它的点击
-      if (target?.closest?.('.art-mask')) return;
-      e.stopPropagation();
-      if (art.controls.show) {
-        art.controls.show = false;
-        controlsUserHidden = true;
-      } else {
-        art.controls.show = true;
-        controlsUserHidden = false;
-      }
-    };
-    el?.addEventListener('click', onBlankClickToggle, true);
-
+    // 桌面点击与双击、触屏点按显隐由 ArtPlayer 自身处理。
     // —— 进度条预览 ——
     // 触屏：拖动只预览、松手才跳转；桌面：鼠标悬停/拖动进度条预览，跳转走原生逻辑。
     let progressPreview: ProgressPreviewHandle | null = null;
@@ -934,12 +904,12 @@ export function PlayerShell({
     }
 
     const onTouchStart = (e: TouchEvent) => {
-      if (art.video?.paused) return;
+      if (art.video?.paused || art.isLock || e.touches.length !== 1) return;
       // 已有触控在处理时忽略新手指：否则第二指会把 originalRate 捕获成 3.0，
       // 松手后倍速永久卡在 3x；旧定时器句柄也会被覆盖成无法清除的幽灵触发
       if (isLongPress || longPressTimer) return;
       // 控制栏 / 设置面板上的长按不触发倍速（按住进度条拖动、长按倍速菜单项会误触）
-      if ((e.target as HTMLElement).closest?.('.art-controls, .art-settings')) return;
+      if (e.target !== art.video) return;
       originalRate = art.video.playbackRate;
       longPressTimer = setTimeout(() => {
         if (art.video?.paused) return;
@@ -958,6 +928,7 @@ export function PlayerShell({
     };
     const onTouchMove = (e: TouchEvent) => {
       if (isLongPress) e.preventDefault();
+      else if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null; }
     };
     // ArtPlayer 的 contextmenu 组件只在桌面端初始化（移动端构造函数里跳过 init），
     // 长按倍速因而会连带呼出系统原生菜单/气泡。播放器表面没有可用的原生菜单，统一抑制
@@ -996,9 +967,6 @@ export function PlayerShell({
       el?.removeEventListener('touchmove', onTouchMove);
       el?.removeEventListener('contextmenu', onContextMenu);
       art.video?.removeEventListener('resize', reportVideoHeight);
-      el?.removeEventListener('mousemove', showControlsOnPointerMove);
-      el?.removeEventListener('mouseleave', hideControlsOnMouseLeave);
-      el?.removeEventListener('click', onBlankClickToggle, true);
       progressPreview?.dispose();
       progressPreview = null;
       restoreCleanupRef.current?.();
@@ -1022,6 +990,7 @@ export function PlayerShell({
   useEffect(() => {
     const video = artRef.current?.video as HTMLVideoElement | undefined;
     if (!video) return;
+    iphoneAudioFor(video)?.setBoost(volumeBoost);
     if (volumeBoost) {
       volumeBoostRef.current = attachVolumeBoost(video) ?? volumeBoostRef.current;
       volumeBoostRef.current?.setBoost(true);
@@ -1099,72 +1068,65 @@ export function PlayerShell({
   return (
     <div className="relative w-full h-full">
       <div ref={containerRef} className="w-full h-full" style={{ WebkitTouchCallout: 'none' }} />
-      {showPoster && !error && (
-        <div
-          className="absolute inset-0 bg-black pointer-events-none"
-          style={{
-            backgroundImage: 'url(/player-poster.png)',
-            backgroundSize: 'contain',
-            backgroundPosition: 'center',
-            backgroundRepeat: 'no-repeat',
-          }}
-        />
-      )}
-      {!error && skipPrompt && (
-        <button
-          type="button"
-          className="absolute bottom-16 left-1/2 -translate-x-1/2 z-10 rounded-full bg-black/70 px-4 py-2 text-sm text-white transition-colors hover:bg-black/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
-          onClick={() => {
-            if (skipPrompt.type === 'ending') {
-              finishBySkip(skipPrompt);
-              return;
-            }
-            const from = artRef.current?.currentTime ?? 0;
-            if (skipTo(skipPrompt.end)) {
-              handledSegmentsRef.current.add(segmentKey(skipPrompt));
-              rememberSkip(from, skipPrompt);
-              updateSkipPrompt(null);
-              showHint(skipPrompt.type === 'opening' ? '已跳过片头' : '已跳过中段');
-            }
-          }}
-        >
-          {skipPrompt.type === 'ending'
-            ? '跳过片尾'
-            : skipPrompt.type === 'opening'
-              ? '跳过片头'
-              : '跳过中段'}
-        </button>
-      )}
-      {error && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/80">
-          <p className="text-danger text-sm">{error}</p>
-          <button className="btn-ghost text-xs" onClick={() => location.reload()}>
-            重新加载
+      {overlayHost && createPortal(<>
+        {!error && skipPrompt && (
+          <button
+            type="button"
+            className="absolute bottom-16 left-1/2 -translate-x-1/2 z-10 rounded-full bg-black/70 px-4 py-2 text-sm text-white transition-colors hover:bg-black/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+            onClick={() => {
+              if (skipPrompt.type === 'ending') {
+                finishBySkip(skipPrompt);
+                return;
+              }
+              const from = artRef.current?.currentTime ?? 0;
+              if (skipTo(skipPrompt.end)) {
+                handledSegmentsRef.current.add(segmentKey(skipPrompt));
+                rememberSkip(from, skipPrompt);
+                updateSkipPrompt(null);
+                showHint(skipPrompt.type === 'opening' ? '已跳过片头' : '已跳过中段');
+              }
+            }}
+          >
+            {skipPrompt.type === 'ending'
+              ? '跳过片尾'
+              : skipPrompt.type === 'opening'
+                ? '跳过片头'
+                : '跳过中段'}
           </button>
-        </div>
-      )}
-      {(hint || undoSkip) && (
-        <div className="absolute top-4 left-1/2 -translate-x-1/2 z-10 flex items-center gap-2 rounded-full bg-black/70 px-3 py-1.5 text-sm text-white animate-fade-in">
-          {/* 撤销窗口比普通提示长：hint 已淡出时仍要让用户知道刚才跳过了什么 */}
-          <span className="pointer-events-none">
-            {hint || (undoSkip ? `已跳过${SEGMENT_LABELS[undoSkip.segment.type]}` : '')}
-          </span>
-          {undoSkip && (
-            <button
-              type="button"
-              className="pointer-events-auto shrink-0 rounded-full bg-white/20 px-2 py-0.5 text-xs font-medium transition-colors hover:bg-white/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
-              onClick={undoLastSkip}
-            >
-              撤销
-            </button>
-          )}
-        </div>
-      )}
-      {autoplayNext && !error && (
-        <div className="absolute bottom-16 right-3 text-[10px] text-muted bg-black/50 px-2 py-0.5 rounded pointer-events-none">
-          自动连播已开启
-        </div>
-      )}
+        )}
+        {error && (
+          <div role="alert" className="absolute inset-0 z-50 flex flex-col items-center justify-center gap-2 bg-black/90 p-3 text-center text-white">
+            <strong className="text-base">暂时无法播放</strong>
+            <p className="max-w-lg text-xs text-white/75">{error}</p>
+            <div className="mt-2 flex gap-2">
+              <button className="btn min-h-10 bg-white text-black" onClick={() => loadEpisode(url)}>重新播放</button>
+              {onRequestSwitchSource && <button className="btn min-h-10 border border-white/40 text-white" onClick={() => {
+                const art = artRef.current;
+                if (art?.fullscreen) art.fullscreen = false;
+                if (art?.fullscreenWeb) art.fullscreenWeb = false;
+                onRequestSwitchSource(error);
+              }}>切换资源</button>}
+            </div>
+          </div>
+        )}
+        {!error && (hint || undoSkip) && (
+          <div className="absolute top-4 left-1/2 -translate-x-1/2 z-10 flex items-center gap-2 rounded-full bg-black/70 px-3 py-1.5 text-sm text-white animate-fade-in">
+            {/* 撤销窗口比普通提示长：hint 已淡出时仍要让用户知道刚才跳过了什么 */}
+            <span className="pointer-events-none">
+              {hint || (undoSkip ? `已跳过${SEGMENT_LABELS[undoSkip.segment.type]}` : '')}
+            </span>
+            {undoSkip && (
+              <button
+                type="button"
+                className="pointer-events-auto shrink-0 rounded-full bg-white/20 px-2 py-0.5 text-xs font-medium transition-colors hover:bg-white/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                onClick={undoLastSkip}
+              >
+                撤销
+              </button>
+            )}
+          </div>
+        )}
+      </>, overlayHost)}
     </div>
   );
 }

@@ -2,7 +2,10 @@
 
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
+import { useLiveQuery } from 'dexie-react-hooks';
+import { db } from '@/lib/db';
 import { useQuery } from '@tanstack/react-query';
+import { FilmShelf } from '@/components/film-library';
 import { Header } from '@/components/header';
 import { RecommendSection } from '@/components/douban-section';
 import { DetailModal } from '@/components/detail-modal';
@@ -45,10 +48,12 @@ function HomeContent() {
   const yellowFilter = useAppStore((s) => s.yellowFilter);
   const sourceHealth = useAppStore((s) => s.sourceHealth);
   const subscriptions = useAppStore((s) => s.subscriptions);
+  const [setupTab, setSetupTab] = useState<'vod' | 'subs' | null>(null);
   const [input, setInput] = useState(urlQuery);
   const [detailItem, setDetailItem] = useState<SearchResultItem | null>(null);
   /** 流式搜索中已结算的源（data 就绪前用于增量渲染） */
   const [streamedOutcomes, setStreamedOutcomes] = useState<SourceSearchOutcome[]>([]);
+  const history = useLiveQuery(() => urlQuery ? db.history.orderBy('timestamp').reverse().toArray() : [], [urlQuery]);
   const inputRef = useRef<HTMLInputElement>(null);
 
   // URL 驱动搜索：?s= 变化时回填输入框
@@ -111,7 +116,7 @@ function HomeContent() {
         },
       });
     },
-    enabled: Boolean(urlQuery) && selectedSources.length > 0,
+    enabled: Boolean(urlQuery) && selectedSources.length > 0 && !setupTab,
     // 5 分钟内从播放页返回时直接使用缓存，不重新搜索（服务端另有 60s 结果缓存兜底）
     staleTime: 300_000,
   });
@@ -126,10 +131,7 @@ function HomeContent() {
       inputRef.current?.focus();
       return;
     }
-    if (selectedSources.length === 0) {
-      toast('请先在设置中添加并勾选点播源', 'warning');
-      return;
-    }
+    searchHistory.close();
     router.push(`/?s=${encodeURIComponent(query)}`, { scroll: false });
     searchHistory.record(query);
   };
@@ -165,7 +167,7 @@ function HomeContent() {
 
   return (
     <div className="min-h-screen flex flex-col">
-      <Header />
+      <Header setupTab={setupTab} onCloseSetup={() => setSetupTab(null)} />
 
       <main className="relative flex-1 max-w-6xl w-full mx-auto px-4 py-6">
         {/* 首屏氛围渐变 */}
@@ -300,34 +302,40 @@ function HomeContent() {
               </h2>
             </div>
 
-            {failures.length > 0 && (
-              <div className="mb-3 text-xs bg-chip rounded-lg px-3 py-2 flex flex-wrap gap-x-3 gap-y-1">
-                <span className="text-faint">{isSearching ? '以下源暂时无响应：' : '部分点播源请求失败：'}</span>
-                {failures.map((f) => (
-                  <span key={f.sourceKey} className={f.timedOut ? 'text-warning' : 'text-faint'}>
-                    {f.timedOut ? '⏱' : '✗'} {sourceName(f.sourceKey)}
-                    {f.timedOut ? ' 超时' : ''}
-                  </span>
-                ))}
-              </div>
-            )}
+            {(failures.length + disabledSources.length + offSubscriptionSources.length > 0) && (
+              <details className="mb-3 rounded-lg bg-chip px-3 py-2 text-xs text-muted" open={list.length === 0 && !isSearching || undefined}>
+                <summary className="cursor-pointer">来源状态</summary>
+                {failures.length > 0 && (
+                  <div className="mb-3 text-xs bg-chip rounded-lg px-3 py-2 flex flex-wrap gap-x-3 gap-y-1">
+                    <span className="text-faint">{isSearching ? '以下源暂时无响应：' : '部分点播源请求失败：'}</span>
+                    {failures.map((f) => (
+                      <span key={f.sourceKey} className={f.timedOut ? 'text-warning' : 'text-faint'}>
+                        {f.timedOut ? '⏱' : '✗'} {sourceName(f.sourceKey)}
+                        {f.timedOut ? ' 超时' : ''}
+                      </span>
+                    ))}
+                  </div>
+                )}
 
-            {disabledSources.length > 0 && (
-              <div className="mb-3 text-xs text-faint bg-chip rounded-lg px-3 py-2">
-                {disabledSources.length} 个源因连续超时/失败已暂停参与搜索（临时停用的到期自动恢复，
-                长期停用的需在设置中手动恢复）：{disabledSources.map((key) => sourceName(key)).join('、')}
-              </div>
-            )}
+                {disabledSources.length > 0 && (
+                  <div className="mb-3 text-xs text-faint bg-chip rounded-lg px-3 py-2">
+                    {disabledSources.length} 个源因连续超时/失败已暂停参与搜索（临时停用的到期自动恢复，
+                    长期停用的需在设置中手动恢复）：{disabledSources.map((key) => sourceName(key)).join('、')}
+                  </div>
+                )}
 
-            {offSubscriptionSources.length > 0 && (
-              <div className="mb-3 text-xs text-faint bg-chip rounded-lg px-3 py-2">
-                {offSubscriptionSources.length} 个源所属的订阅已停用，未参与本次搜索（在设置 → 数据源订阅中可重新启用）：
-                {offSubscriptionSources.map((key) => sourceName(key)).join('、')}
-              </div>
+                {offSubscriptionSources.length > 0 && (
+                  <div className="mb-3 text-xs text-faint bg-chip rounded-lg px-3 py-2">
+                    {offSubscriptionSources.length} 个源所属的订阅已停用，未参与本次搜索（在设置 → 数据源订阅中可重新启用）：
+                    {offSubscriptionSources.map((key) => sourceName(key)).join('、')}
+                  </div>
+                )}
+
+              </details>
             )}
 
             {selectedSources.length === 0 ? (
-              <NoSourceGuide hasSources={customAPIs.length > 0 || envSources.length > 0} />
+              <NoSourceGuide onSetup={setSetupTab} hasSources={customAPIs.length > 0 || envSources.length > 0} />
             ) : list.length > 0 ? (
               <>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 items-start">
@@ -335,6 +343,7 @@ function HomeContent() {
                     <AggregatedCard
                       key={group.key}
                       group={group}
+                      history={history ?? []}
                       sources={selectedSources}
                       onOpen={(item) => setDetailItem(item)}
                     />
@@ -363,6 +372,8 @@ function HomeContent() {
             )}
           </section>
         )}
+
+        {!urlQuery && <FilmShelf />}
 
         {/* 首页推荐（有搜索时隐藏） */}
         {!urlQuery && (
@@ -401,21 +412,17 @@ function ResultsSkeleton() {
 }
 
 /** 无点播源 / 未勾选点播源时的引导（替代旧版首屏静默空白） */
-function NoSourceGuide({ hasSources = false }: { hasSources?: boolean }) {
+function NoSourceGuide({ hasSources, onSetup }: {
+  hasSources: boolean; onSetup: (tab: 'vod' | 'subs') => void;
+}) {
   return (
-    <div className="border border-dashed border-line rounded-xl p-10 text-center max-w-lg mx-auto">
-      <h3 className="text-content font-medium mb-2">{hasSources ? '尚未勾选点播源' : '先添加一个点播源'}</h3>
-      <p className="text-sm text-muted leading-relaxed">
-        {hasSources ? (
-          <>点击右上角「设置」，勾选要参与搜索的点播源后重新搜索。</>
-        ) : (
-          <>
-            LibreTV 不内置任何采集站。点击右上角「设置 → 添加 API」，填入一个
-            Apple CMS 采集站地址（如 <code className="text-accent text-xs">https://example.com/api.php/provide/vod</code>），
-            勾选后即可开始搜索。
-          </>
-        )}
-      </p>
+    <div className="mx-auto max-w-lg rounded-xl border border-dashed border-line p-6 text-center">
+      <h3 className="mb-2 font-medium">{hasSources ? '当前没有可用的点播源' : '先添加一个点播源'}</h3>
+      <p className="mb-4 text-sm text-muted">配置好点播源并关闭设置后，会自动搜索刚才的片名。</p>
+      <div className="flex justify-center gap-2">
+        <button className="btn-primary" onClick={() => onSetup('vod')}>{hasSources ? '管理点播源' : '添加点播源'}</button>
+        <button className="btn-ghost" onClick={() => onSetup('subs')}>导入订阅</button>
+      </div>
     </div>
   );
 }

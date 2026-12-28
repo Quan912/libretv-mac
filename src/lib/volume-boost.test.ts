@@ -26,16 +26,18 @@ interface Harness {
 type FakeNode = {
   __name: string;
   connect: (target: { __name: string }) => void;
-  disconnect: () => void;
+  disconnect: (target?: { __name: string }) => void;
   gain?: { value: number };
   threshold?: { value: number };
   knee?: { value: number };
   ratio?: { value: number };
   attack?: { value: number };
   release?: { value: number };
+  fftSize?: number;
+  getFloatTimeDomainData?: (data: Float32Array) => void;
 };
 
-function installFakeAudio(initialState: 'running' | 'suspended' = 'running'): Harness {
+function installFakeAudio(initialState: 'running' | 'suspended' = 'running', sample = 0): Harness {
   const links = new Set<string>();
   const stats = { mediaSourceCalls: 0, ctxCreations: 0, added: [] as string[], removed: [] as string[] };
   let seq = 0;
@@ -46,7 +48,10 @@ function installFakeAudio(initialState: 'running' | 'suspended' = 'running'): Ha
     const node: FakeNode = {
       __name: name,
       connect: (target: { __name: string }) => { links.add(`${name}->${target.__name}`); },
-      disconnect: () => { for (const l of Array.from(links)) if (l.startsWith(`${name}->`)) links.delete(l); },
+      disconnect: (target) => {
+        if (target) links.delete(`${name}->${target.__name}`);
+        else for (const link of links) if (link.startsWith(`${name}->`)) links.delete(link);
+      },
       ...extra,
     };
     created[prefix] = node;
@@ -71,6 +76,10 @@ function installFakeAudio(initialState: 'running' | 'suspended' = 'running'): Ha
       seenElements.add(el);
       return mk('mediaSource');
     };
+    createAnalyser = () => mk('analyser', {
+      fftSize: 2048,
+      getFloatTimeDomainData: data => { data.fill(sample); },
+    });
     createGain = () => mk('gain', { gain: { value: 1 } });
     createDynamicsCompressor = () =>
       mk('compressor', {
@@ -177,6 +186,38 @@ describe('增益链接线', () => {
     handle.setBoost(true);
     expect(h.edges().sort()).toEqual([...BOOSTED].sort());
     expect(h.edges()).not.toContain('mediaSource->destination');
+  });
+
+  it.each([{ sample: 0.2, audible: true }, { sample: 0, audible: false }])(
+    '只有检测到音频信号才提供增益滑杆，检测后保留播放通路 ($sample)',
+    async ({ sample, audible }) => {
+      vi.useFakeTimers();
+      try {
+        const h = installFakeAudio('running', sample);
+        const mod = await freshModule();
+        const handle = mod.attachVolumeBoost(video('blob:http://localhost/test'))!;
+        const probing = handle.hasAudioSignal(new AbortController().signal);
+        await vi.runAllTimersAsync();
+        expect(await probing).toBe(audible);
+        expect(h.edges().sort()).toEqual([...BOOSTED].sort());
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  );
+
+  it('触屏音量在切换放大时保留，恢复满音量后可直通', async () => {
+    const h = installFakeAudio('running');
+    const mod = await freshModule();
+    const handle = mod.attachVolumeBoost(video('blob:http://localhost:8080/x'))!;
+    handle.setOutputLevel(0.3, false);
+    expect(h.edges().sort()).toEqual(['gain->destination', 'mediaSource->gain']);
+    handle.setOutputLevel(0.4, false);
+    expect(h.nodes().gain).toBe(0.4);
+    handle.setBoost(true);
+    expect(h.nodes().gain).toBeCloseTo(0.4 * mod.VOLUME_BOOST_GAIN);
+    handle.setOutputLevel(1, false);
+    expect(h.edges()).toEqual(['mediaSource->destination']);
   });
 
   it('同一元素重复 attach 幂等：createMediaElementSource 只调一次、返回同一句柄', async () => {

@@ -6,6 +6,8 @@ import Hls, { type HlsConfig } from 'hls.js';
 import { Spinner } from './states';
 import { prefersTouchPointer } from '@/lib/touch-pointer';
 import { ART_DEFAULT_CONTROL_HIDE_MS, TOUCH_CONTROL_HIDE_MS } from '@/lib/control-hide';
+import { iphoneAudioFor, watchIPhoneAudio } from '@/lib/iphone-hls-audio';
+import { installVolumeControls } from '@/lib/touch-volume';
 import { attachVolumeBoost, type VolumeBoostHandle } from '@/lib/volume-boost';
 
 /**
@@ -172,6 +174,7 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel, volumeBoo
         fragLoadingRetryDelay: 800,
       };
       const hls = new Hls(hlsConfig);
+      watchIPhoneAudio(hls, video);
       hlsRef.current = hls;
       hls.loadSource(mediaUrl);
       hls.attachMedia(video);
@@ -348,6 +351,13 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel, volumeBoo
       },
     });
     artRef.current = art;
+    installVolumeControls(art, () => {
+      if (!volumeBoostRef.current) {
+        volumeBoostRef.current = attachVolumeBoost(art.video);
+        volumeBoostRef.current?.setBoost(volumeBoostSettingRef.current);
+      }
+      return volumeBoostRef.current;
+    }, () => volumeBoostSettingRef.current);
     art.on('video:loadedmetadata', () => {
       try {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -432,6 +442,7 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel, volumeBoo
   useEffect(() => {
     const video = artRef.current?.video as HTMLVideoElement | undefined;
     if (!video) return;
+    iphoneAudioFor(video)?.setBoost(volumeBoost);
     if (volumeBoost) {
       volumeBoostRef.current = attachVolumeBoost(video) ?? volumeBoostRef.current;
       volumeBoostRef.current?.setBoost(true);
@@ -442,7 +453,7 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel, volumeBoo
 
   return (
     <div className="relative w-full h-full">
-      <div ref={containerRef} className="w-full h-full" />
+      <div ref={containerRef} className="live-player w-full h-full" />
       {/* 起播前的品牌占位图 */}
       {showPoster && !error && (
         <div

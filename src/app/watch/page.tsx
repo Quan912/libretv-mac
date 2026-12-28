@@ -4,6 +4,7 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import dynamic from 'next/dynamic';
 import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
+import Image from 'next/image';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/client-api';
 // 播放器（artplayer + hls.js）按需加载：拆出独立 chunk，不占首屏 First Load JS
@@ -26,21 +27,22 @@ import {
   type SkipSegment,
 } from '@/lib/skip-marks';
 import type { PlayerSkipApi } from '@/components/player-shell';
+import { SaveFilmButton } from '@/components/film-library';
+import { HandoffPanel } from '@/components/handoff-panel';
 import { useToast } from '@/components/toast';
 import { enqueueDownload } from '@/components/download-manager';
 import { Icon } from '@/components/icon';
 import { useAuth } from '@/components/auth';
-import { resolveSource, useAppStore } from '@/lib/store';
+import { resolveFilmSource, useAppStore } from '@/lib/store';
 import { qualityKey } from '@/lib/quality';
 import {
-  clearProgress,
+  finishEpisode,
   progressKeyOf,
   saveProgress,
-  updateHistoryProgress,
   upsertHistory,
   db,
 } from '@/lib/db';
-import { cn, formatTime } from '@/lib/utils';
+import { buildWatchUrl, cn, formatTime } from '@/lib/utils';
 
 /**
  * 播放页（唯一入口，替代旧版 watch.html → player.html 跳转链）。
@@ -59,16 +61,17 @@ function WatchContent() {
   const searchParams = useSearchParams();
   const router = useRouter();
   const store = useAppStore();
-  const { verified } = useAuth();
+  const { verified, checked, openLogin } = useAuth();
   const { toast } = useToast();
 
-  const sourceKey = searchParams.get('source') || '';
+  const requestedKey = searchParams.get('source') || '';
   const vodId = searchParams.get('id') || '';
   const directUrl = searchParams.get('url') || '';
   const titleParam = searchParams.get('title') || '';
   const indexParam = parseInt(searchParams.get('index') || '0', 10) || 0;
 
-  const [reversed, setReversed] = useState(false);
+  const [handoff, setHandoff] = useState<{ path: string; position: number } | null>(null);
+  const [theater, setTheater] = useState(false);
   const [switchOpen, setSwitchOpen] = useState(false);
   const [skipPanelOpen, setSkipPanelOpen] = useState(false);
   // 播放器对外暴露的精确时间读取接口（「记录当前」用），随播放器卸载置空
@@ -105,10 +108,9 @@ function WatchContent() {
     };
   }, [skipPanelOpen]);
 
-  const source = resolveSource(store, sourceKey, {
-    url: searchParams.get('sourceUrl') || undefined,
-    detail: searchParams.get('detail') || undefined,
-  });
+  const sharedUrl = searchParams.get('sourceUrl') || undefined;
+  const source = resolveFilmSource(store, requestedKey, sharedUrl, searchParams.get('detail') || undefined);
+  const sourceKey = source?.key ?? requestedKey;
 
   // 详情查询：无 id（纯直连链接分享）时跳过
   const detailQuery = useQuery({
@@ -152,51 +154,52 @@ function WatchContent() {
 
   const goEpisode = useCallback(
     (index: number) => {
+      if (index < 0 || index >= episodes.length || index === currentIndex) return;
       const sp = new URLSearchParams(searchParams.toString());
+      sp.set('source', sourceKey);
       sp.set('index', String(index));
       sp.set('url', episodes[index] || directUrl);
       sp.delete('position');
       router.replace(`/watch?${sp.toString()}`, { scroll: false });
     },
-    [router, searchParams, episodes, directUrl]
+    [router, searchParams, episodes, directUrl, currentIndex, sourceKey]
   );
 
   // 进度恢复优先级：URL position 参数 > IndexedDB 记录
   const getRestorePosition = useCallback(async () => {
-    const urlPos = parseInt(searchParams.get('position') || '0', 10) || 0;
-    if (urlPos > 0) return urlPos;
-    if (!vodId) return 0;
-    const entry = await db.progress.get(progressKeyOf(sourceKey, vodId, currentIndex));
-    return entry?.position ?? 0;
-  }, [searchParams, sourceKey, vodId, currentIndex]);
+    const urlPos = Number.parseInt(searchParams.get('position') ?? '', 10);
+    if (Number.isFinite(urlPos) && urlPos >= 0) return urlPos;
+    if (!vodId && !directUrl) return 0;
+    const id = vodId || directUrl;
+    const entry = await db.progress.get(progressKeyOf(sourceKey, id, currentIndex));
+    if (entry) return entry.position;
+    const history = await db.history.get(`${sourceKey}_${id}`);
+    return history?.episodeIndex === currentIndex && !history.completed ? history.playbackPosition : 0;
+  }, [searchParams, sourceKey, vodId, directUrl, currentIndex]);
 
   // 写入观看历史（进入页面即记录，进度后续增量更新）
   useEffect(() => {
     if (!verified || !sourceKey || !currentUrl) return;
-    const timer = setTimeout(() => {
-      upsertHistory({
-        sourceKey,
-        sourceUrl: source?.url,
-        vodId: vodId || currentUrl,
-        title: videoTitle,
-        pic: detailQuery.data?.videoInfo?.cover,
-        episodeIndex: currentIndex,
-        totalEpisodes: episodes.length,
-        playbackPosition: 0,
-        duration: 0,
-        timestamp: Date.now(),
-      }).catch(() => {});
-    }, 2000);
-    return () => clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [verified, sourceKey, vodId, currentIndex, videoTitle, currentUrl]);
+    void upsertHistory({
+      sourceKey,
+      sourceUrl: source?.url,
+      vodId: vodId || currentUrl,
+      title: videoTitle,
+      pic: detailQuery.data?.videoInfo?.cover,
+      episodeIndex: currentIndex,
+      totalEpisodes: episodes.length,
+      playbackPosition: 0,
+      duration: 0,
+      timestamp: Date.now(),
+    }).catch(() => {});
+
+  }, [verified, sourceKey, source?.url, vodId, currentIndex, videoTitle, currentUrl, episodes.length, detailQuery.data?.videoInfo?.cover]);
 
   // 播放中与暂停时的进度落盘逻辑一致，共用同一回调
   const handleProgress = useCallback(
     (position: number, duration: number) => {
-      if (vodId) {
-        saveProgress(sourceKey, vodId, currentIndex, position, duration).catch(() => {});
-        updateHistoryProgress(sourceKey, vodId || currentUrl, position, duration).catch(() => {});
+      if (sourceKey && (vodId || currentUrl)) {
+        void saveProgress(sourceKey, vodId || currentUrl, currentIndex, position, duration).catch(() => {});
       }
     },
     [sourceKey, vodId, currentIndex, currentUrl]
@@ -206,14 +209,14 @@ function WatchContent() {
   const autoNextTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => {
     if (autoNextTimer.current) clearTimeout(autoNextTimer.current);
-  }, []);
+  }, [sourceKey, vodId, currentIndex, store.autoplayNext]);
 
   const handleEnded = useCallback(() => {
-    if (vodId) clearProgress(sourceKey, vodId, currentIndex).catch(() => {});
+    if (vodId || currentUrl) void finishEpisode(sourceKey, vodId || currentUrl, currentIndex).catch(() => {});
     if (store.autoplayNext && currentIndex < episodes.length - 1) {
       autoNextTimer.current = setTimeout(() => goEpisode(currentIndex + 1), 800);
     }
-  }, [store.autoplayNext, currentIndex, episodes.length, goEpisode, sourceKey, vodId]);
+  }, [store.autoplayNext, currentIndex, episodes.length, goEpisode, sourceKey, vodId, currentUrl]);
 
   // 快捷键（Shift+I/O/S/E）记录片段：校验后写入
   const handleRecordSegment = useCallback(
@@ -248,7 +251,8 @@ function WatchContent() {
   // Alt+←/→ 集数切换快捷键
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (!e.altKey) return;
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.repeat || e.defaultPrevented) return;
+      if (document.querySelector('[aria-modal="true"]') || (e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable="true"], [role="dialog"]'))) return;
       if (e.key === 'ArrowLeft' && currentIndex > 0) {
         e.preventDefault();
         goEpisode(currentIndex - 1);
@@ -261,12 +265,10 @@ function WatchContent() {
     return () => document.removeEventListener('keydown', handler);
   }, [currentIndex, episodes.length, goEpisode]);
 
-  const orderedEpisodes = reversed ? [...episodes].map((_, i) => episodes.length - 1 - i) : episodes.map((_, i) => i);
-
   if (!verified) {
     return (
       <div className="min-h-screen flex items-center justify-center">
-        <p className="text-faint text-sm">等待访问验证...</p>
+        {checked ? <button className="btn-primary" onClick={openLogin}>验证后继续观看</button> : <p className="text-faint text-sm">等待访问验证…</p>}
       </div>
     );
   }
@@ -286,21 +288,35 @@ function WatchContent() {
   }
 
   return (
-    <div className="min-h-screen flex flex-col">
-      <header className="sticky top-0 z-40 bg-surface/90 backdrop-blur border-b border-line">
-        <div className="max-w-7xl mx-auto px-3 sm:px-4 h-14 flex items-center gap-1.5 sm:gap-3">
+    <div className="watch-page min-h-screen">
+      <header className="border-b border-line bg-surface/80">
+        <nav className="watch-width flex h-14 items-center gap-3" aria-label="播放页导航">
           <BackButton />
-          <HomeButton />
+          <Link href="/" className="flex items-center gap-2 font-semibold tracking-tight" aria-label="LibreTV 首页">
+            <Image src="/icons/icon-96.png" width="28" height="28" alt="" />
+            LibreTV
+          </Link>
+          <span aria-hidden className="h-4 w-px bg-line" />
+          <span className="text-sm text-muted">点播</span>
+        </nav>
+      </header>
+
+      <main className="watch-width py-4 sm:py-6">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
-            <h1 className="text-sm font-medium text-content truncate">{videoTitle}</h1>
-            <p className="text-xs text-faint">
-              {source.name}
-              {episodes.length > 0 && ` · 第 ${currentIndex + 1}/${episodes.length} 集`}
+            <h1 className="break-words text-xl font-semibold tracking-tight sm:text-2xl">{videoTitle}</h1>
+            <p className="mt-1 flex items-center gap-2 text-xs text-muted">
+              <Icon name="link" className="size-3.5" />{source.name}
+              {episodes.length > 1 && <span>· 第 {currentIndex + 1} 集</span>}
             </p>
           </div>
-          <div className="ml-auto flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2">
+            {vodId && episodes.length > 0 && <SaveFilmButton watching film={{
+              sourceKey, vodId, sourceUrl: source.url, detail: source.detail, title: videoTitle, total: episodes.length,
+            }} />}
             <button
-              className="btn-ghost btn-sm"
+              className="btn-ghost min-h-9"
+              disabled={!currentUrl}
               onClick={() => {
                 if (!currentUrl) return;
                 enqueueDownload({
@@ -313,28 +329,23 @@ function WatchContent() {
                 // 这里先提示的话，用户随后取消保存位置会出现「已加入→已取消」的矛盾
               }}
             >
-              {/* 手机上顶栏放不下完整按钮：只留图标，aria-label 保证可访问性 */}
-              <Icon name="download" className="w-4 h-4 sm:hidden" />
-              <span className="hidden sm:inline">下载本集</span>
-              <span className="sr-only sm:hidden">下载本集</span>
+              <Icon name="download" className="size-4" />
+              下载本集
             </button>
-            <button className="btn-ghost btn-sm" onClick={() => setSwitchOpen(true)}>
-              切换资源
+            <button className="btn-ghost min-h-9" onClick={() => setSwitchOpen(true)}>
+              <Icon name="refresh" className="size-4" />切换资源
             </button>
           </div>
         </div>
-      </header>
-
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 py-4">
-        <div className="grid grid-cols-1 lg:grid-cols-[1fr_300px] gap-4">
-          <div>
-            <div ref={playerFrameRef} className="aspect-video bg-black rounded-lg overflow-hidden">
+        <div className={cn('watch-layout', theater && 'watch-theater')}>
+          <div className="min-w-0">
+            <div ref={playerFrameRef} className="watch-frame aspect-video bg-black">
               {currentUrl ? (
                 <PlayerShell
                   url={currentUrl}
                   title={videoTitle}
                   adFilter={store.adFilter}
-                  autoplayNext={store.autoplayNext}
+                  onRequestSwitchSource={() => setSwitchOpen(true)}
                   skipMark={skipMark}
                   autoSkipSegments={store.autoSkipSegments}
                   volumeBoost={store.volumeBoost}
@@ -375,24 +386,13 @@ function WatchContent() {
               )}
             </div>
 
-            {/* 操作栏 */}
-            <div className="flex flex-wrap items-center gap-2 mt-3">
+            <div className="watch-tools flex flex-wrap items-center gap-2 border border-line bg-surface p-2 sm:p-3">
+              {episodes.length > 1 && <>
+                <button className="btn-ghost min-h-10" disabled={currentIndex === 0} onClick={() => goEpisode(currentIndex - 1)}>上一集</button>
+                <button className="btn-primary min-h-10" disabled={currentIndex === episodes.length - 1} onClick={() => goEpisode(currentIndex + 1)}>下一集</button>
+              </>}
               <button
-                className="btn-ghost btn-sm"
-                disabled={currentIndex <= 0}
-                onClick={() => goEpisode(currentIndex - 1)}
-              >
-                上一集
-              </button>
-              <button
-                className="btn-ghost btn-sm"
-                disabled={episodes.length === 0 || currentIndex >= episodes.length - 1}
-                onClick={() => goEpisode(currentIndex + 1)}
-              >
-                下一集
-              </button>
-              <button
-                className={cn('btn-ghost btn-sm', skipPanelOpen && 'bg-chip text-content')}
+                className={cn('btn-ghost min-h-10', skipPanelOpen && 'bg-chip text-content')}
                 aria-expanded={skipPanelOpen}
                 aria-haspopup="dialog"
                 onClick={() => setSkipPanelOpen((v) => !v)}
@@ -407,17 +407,25 @@ function WatchContent() {
                   <span className="ml-1 inline-block size-1.5 rounded-full bg-faint" aria-label="本剧跳过已关闭" />
                 )}
               </button>
-              <label className="flex items-center gap-1.5 text-xs text-muted ml-auto cursor-pointer">
-                <input
-                  type="checkbox"
-                  className="h-3.5 w-3.5 accent-[#2563eb]"
-                  checked={store.autoplayNext}
-                  onChange={(e) => store.updateSettings({ autoplayNext: e.target.checked })}
-                />
-                自动连播
-              </label>
+              <button className="btn-ghost min-h-10" disabled={!currentUrl} onClick={() => {
+                const position = Math.floor(playerApiRef.current?.getCurrentTime() ?? 0);
+                setHandoff({ position, path: buildWatchUrl({ sourceKey, vodId, index: currentIndex, title: videoTitle,
+                  sourceUrl: source.url, detail: source.detail, episodeUrl: vodId && episodes.length ? undefined : currentUrl, position }) });
+              }}>扫码接着看</button>
+              <button className="btn-ghost ml-auto hidden min-h-10 lg:inline-flex" aria-pressed={theater} onClick={() => setTheater(v => !v)}>
+                <Icon name="theater" className="size-4" />{theater ? '退出剧场' : '剧场模式'}
+              </button>
             </div>
 
+            <details className="mt-3 rounded-lg text-xs text-muted">
+              <summary className="w-fit cursor-pointer py-2">播放操作</summary>
+              <div className="flex flex-wrap gap-x-5 gap-y-2 py-2 leading-relaxed">
+                <span>空格 / K 播放或暂停</span><span>← / → 跳转 5 秒</span><span>J / L 跳转 10 秒</span>
+                <span>↑ / ↓ 调节音量</span><span>M 静音</span><span>F 全屏</span>
+                {episodes.length > 1 && <span>Alt + ← / → 切集</span>}
+                <span>触屏长按画面以 3 倍速播放，松手恢复</span>
+              </div>
+            </details>
             <SkipMarkPanel
               open={skipPanelOpen}
               onClose={() => setSkipPanelOpen(false)}
@@ -439,53 +447,21 @@ function WatchContent() {
             />
           </div>
 
-          {/* 剧集侧栏 */}
-          <aside className="bg-surface-raised rounded-lg p-3 h-fit">
-            <div className="flex items-center justify-between gap-2 mb-2.5">
-              <h2 className="text-sm font-semibold text-content">
-                剧集列表{episodes.length > 0 && `（${episodes.length}）`}
-              </h2>
-              {/* 排列开关紧贴它所作用的列表：放在这里才看得出它管的是这一栏的顺序 */}
-              {episodes.length > 1 && (
-                <button
-                  className="btn-ghost btn-sm shrink-0"
-                  onClick={() => setReversed((v) => !v)}
-                  aria-label={reversed ? '切换为正序排列' : '切换为倒序排列'}
-                  title="调整剧集列表的排列顺序"
-                >
-                  <Icon
-                    name="arrowDown"
-                    className={cn('w-3.5 h-3.5 transition-transform', reversed && 'rotate-180')}
-                  />
-                  {reversed ? '正序排列' : '倒序排列'}
-                </button>
-              )}
-            </div>
-            {episodes.length === 0 ? (
-              detailQuery.isLoading ? (
-                <LoadingState />
-              ) : (
-                <EmptyState variant="plain" title={detailQuery.isError ? '获取剧集失败' : '暂无剧集信息'} />
-              )
-            ) : (
-              <div className="grid grid-cols-6 sm:grid-cols-8 lg:grid-cols-4 gap-1.5 max-h-[65vh] overflow-y-auto scrollbar-thin pr-1">
-                {orderedEpisodes.map((realIndex) => (
-                  <EpisodeButton
-                    key={realIndex}
-                    index={realIndex}
-                    active={realIndex === currentIndex}
-                    onClick={() => goEpisode(realIndex)}
-                  />
-                ))}
-              </div>
+          <aside className="watch-sidebar h-fit rounded-xl border border-line bg-surface">
+            <EpisodeList key={`${sourceKey}:${vodId}`} count={episodes.length} current={currentIndex}
+              loading={detailQuery.isLoading} failed={detailQuery.isError} onSelect={goEpisode} />
+            {episodes.length > 1 && (
+              <label className="flex cursor-pointer items-center justify-between gap-3 border-t border-line px-4 py-3 text-sm">
+                自动连播
+                <input type="checkbox" role="switch" className="watch-switch" checked={store.autoplayNext}
+                  onChange={e => store.updateSettings({ autoplayNext: e.target.checked })} />
+              </label>
             )}
-            <p className="hidden md:block text-[10px] text-faint mt-3 leading-relaxed">
-              快捷键：空格 播放/暂停 · ←/→ 快退/快进 5s · ↑/↓ 音量 · F 全屏 · Alt+←/→ 切换集数
-            </p>
           </aside>
         </div>
       </main>
 
+      {handoff && <HandoffPanel {...handoff} onClose={() => setHandoff(null)} />}
       {switchOpen && (
         <SwitchSourceModal
           currentTitle={videoTitle}
@@ -499,22 +475,43 @@ function WatchContent() {
   );
 }
 
-/** 集数按钮：激活时自动滚动进可视区（长剧列表） */
-function EpisodeButton({ index, active, onClick }: { index: number; active: boolean; onClick: () => void }) {
-  const ref = useRef<HTMLButtonElement>(null);
+const EPISODES_PER_GROUP = 40;
 
-  useEffect(() => {
-    if (active) ref.current?.scrollIntoView({ block: 'nearest' });
-  }, [active]);
+function EpisodeList({ count, current, loading, failed, onSelect }: {
+  count: number; current: number; loading: boolean; failed: boolean; onSelect: (index: number) => void;
+}) {
+  const [reversed, setReversed] = useState(false);
+  const [group, setGroup] = useState(Math.floor(current / EPISODES_PER_GROUP));
+  useEffect(() => setGroup(Math.floor(current / EPISODES_PER_GROUP)), [current]);
+  const groups = Math.ceil(count / EPISODES_PER_GROUP);
+  const start = Math.max(0, Math.min(group, groups - 1)) * EPISODES_PER_GROUP;
+  const indices = Array.from({ length: Math.min(EPISODES_PER_GROUP, count - start) }, (_, i) => start + i);
+  if (reversed) indices.reverse();
 
   return (
-    <button
-      ref={ref}
-      className={cn('btn btn-sm !px-1', active ? 'episode-active' : 'btn-ghost')}
-      onClick={onClick}
-    >
-      {index + 1}
-    </button>
+    <section className="p-4" aria-label="选集">
+      <div className="mb-4 flex items-center justify-between gap-2">
+        <h2 className="flex items-baseline gap-2 font-semibold">选集{count > 0 && <small className="text-xs font-normal text-muted">共 {count} 集</small>}</h2>
+        {count > 1 && <button className="btn min-h-9 text-muted hover:bg-hover" aria-label={reversed ? '切换为正序' : '切换为倒序'}
+          onClick={() => setReversed(v => !v)}>
+          <Icon name="arrowDown" className={cn('size-4', reversed && 'rotate-180')} />{reversed ? '倒序' : '正序'}
+        </button>}
+      </div>
+      {groups > 1 && (
+        <select aria-label="选择集数范围" className="input mb-3 w-full" value={start / EPISODES_PER_GROUP} onChange={e => setGroup(Number(e.target.value))}>
+          {Array.from({ length: groups }, (_, i) => reversed ? groups - 1 - i : i).map(i =>
+            <option key={i} value={i}>第 {i * EPISODES_PER_GROUP + 1}–{Math.min(count, (i + 1) * EPISODES_PER_GROUP)} 集</option>)}
+        </select>
+      )}
+      {count ? <div className="watch-episodes grid gap-2">
+        {indices.map(i => (
+          <button key={i} className={cn('btn-ghost min-h-11 tabular-nums', i === current && 'episode-active font-bold')}
+            aria-current={i === current ? 'true' : undefined} aria-label={`第 ${i + 1} 集`} onClick={() => onSelect(i)}>
+            {i === current && <span aria-hidden className="text-[9px]">▶</span>}{i + 1}
+          </button>
+        ))}
+      </div> : loading ? <LoadingState /> : <EmptyState variant="plain" title={failed ? '获取剧集失败' : '暂无剧集信息'} />}
+    </section>
   );
 }
 
@@ -533,19 +530,5 @@ function BackButton() {
         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
       </svg>
     </button>
-  );
-}
-
-/** 首页按钮：直达首页，避免从外链进入时逐级 back */
-function HomeButton() {
-  return (
-    <Link
-      href="/"
-      className="p-2 rounded-md text-muted hover:text-content hover:bg-hover transition-colors"
-      aria-label="回首页"
-      title="回首页"
-    >
-      <Icon name="home" className="w-5 h-5" />
-    </Link>
   );
 }

@@ -8,7 +8,7 @@ vi.mock('./db', () => ({
   saveLiveProbeResults: vi.fn(async () => {}),
 }));
 
-import { isInDisabledSubscription, isSourceDisabled, keyBelongsToSubscription, SOURCE_DISABLE_LADDER, subKeyPrefix, useAppStore } from './store';
+import { resolveFilmSource, isInDisabledSubscription, isSourceDisabled, keyBelongsToSubscription, SOURCE_DISABLE_LADDER, subKeyPrefix, useAppStore } from './store';
 import type { SourceConfig } from './types';
 
 const store = () => useAppStore.getState();
@@ -17,6 +17,7 @@ const list = (urls: string[]): Omit<SourceConfig, 'key'>[] => urls.map((url) => 
 
 beforeEach(() => {
   useAppStore.setState({
+    savedFilms: [],
     customAPIs: [],
     selectedKeys: [],
     subscriptions: [],
@@ -555,5 +556,31 @@ describe('底部细进度条设置项', () => {
     store().updateSettings({ miniProgressBar: false });
     expect(options.partialize(store()).miniProgressBar).toBe(false);
     store().updateSettings({ miniProgressBar: true });
+  });
+});
+
+describe('片单与接力', () => {
+  it('两台设备的源编号冲突时，按分享地址找到本地对应站点', () => {
+    const a = { key: 'custom_0', url: 'https://a.example', name: '甲' };
+    const b = { key: 'custom_1', url: 'https://b.example', name: '乙' };
+    const sources = { customAPIs: [a, b], envSources: [] };
+    expect(resolveFilmSource(sources, a.key, b.url)).toEqual(b);
+    const unknown = resolveFilmSource(sources, a.key, 'https://c.example');
+    expect(unknown?.url).toBe('https://c.example');
+    expect(unknown?.key).not.toBe(a.key);
+  });
+
+  it('后台更新保留未读标记，旧请求不能覆盖重新追剧后的记录', () => {
+    const film = { id: 'show', sourceKey: 'vod', vodId: '1', title: '剧集', kind: 'follow' as const,
+      total: 3, seenTotal: 3, checkedAt: 1, savedAt: 1 };
+    store().saveFilm(film);
+    store().updateFilmCount(film.id, 1, 5, false);
+    expect(store().savedFilms[0]).toMatchObject({ total: 5, seenTotal: 3 });
+    store().updateFilmCount(film.id, 1, 5, true);
+    expect(store().savedFilms[0].seenTotal).toBe(5);
+    store().removeFilm(film.id);
+    store().saveFilm({ ...film, savedAt: 2 });
+    store().updateFilmCount(film.id, 1, 6, false);
+    expect(store().savedFilms[0].total).toBe(3);
   });
 });

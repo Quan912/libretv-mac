@@ -1,11 +1,13 @@
 'use client';
 
+import Link from 'next/link';
+import type { HistoryEntry } from '@/lib/db';
 import { useEffect, useMemo, useState } from 'react';
 import type { SearchResultItem, SourceConfig } from '@/lib/types';
 import { useAppStore } from '@/lib/store';
 import { qualityKey } from '@/lib/quality';
 import { compactRemarks, formatRemarks, inferGroupRemarks } from '@/lib/remarks';
-import { cn } from '@/lib/utils';
+import { buildWatchUrl, cn } from '@/lib/utils';
 import { SmartImage } from './smart-image';
 import { QualityBadge } from './quality-badge';
 import { useQualityProbe } from './use-quality-probe';
@@ -75,8 +77,10 @@ export function AggregatedCard({
   group,
   onOpen,
   sources,
+  history,
 }: {
   group: AggregatedGroup;
+  history: HistoryEntry[];
   onOpen: (item: SearchResultItem) => void;
   /** 完整源配置：探测画质需要 source.url / source.detail，搜索结果里只带 sourceUrl */
   sources?: SourceConfig[];
@@ -131,6 +135,17 @@ export function AggregatedCard({
       .sort((a, b) => height(b.item) - height(a.item) || a.index - b.index)
       .map((entry) => entry.item);
   }, [group.items, qualities]);
+  const health = useAppStore(s => s.sourceHealth);
+  const successful = history.filter(h => h.playbackPosition > 0 || h.completed);
+  const last = successful.find(h => group.items.some(i => i.sourceKey === h.sourceKey && i.vodId === h.vodId));
+  const recentSources = new Set(successful.filter(h => Date.now() - h.timestamp < 30 * 86400000).map(h => h.sourceKey));
+  const rank = (item: SearchResultItem) => (recentSources.has(item.sourceKey) ? 2 : 0) - (health[item.sourceKey]?.ok === false ? 1 : 0);
+  const preferred = group.items.find(i => i.sourceKey === last?.sourceKey && i.vodId === last?.vodId)
+    ?? sortedItems.reduce((best, item) => rank(item) > rank(best) ? item : best);
+  const source = sources?.find(s => s.key === preferred.sourceKey);
+  const index = last ? last.episodeIndex + (last.completed && last.episodeIndex + 1 < last.totalEpisodes ? 1 : 0) : 0;
+  const playUrl = buildWatchUrl({ sourceKey: preferred.sourceKey, vodId: preferred.vodId, title: group.name,
+    index, sourceUrl: source?.url ?? preferred.sourceUrl, detail: source?.detail });
   const bestHeight = sortedItems.reduce((max, item) => Math.max(max, heightOf(item)), 0);
   // 并列最高时只强调排在第一的那一行：三个源里框两个等于没有推荐
   const firstBest = sortedItems.find((item) => bestHeight > 0 && heightOf(item) === bestHeight);
@@ -149,7 +164,7 @@ export function AggregatedCard({
     >
       {/* 不用 h-full：展开面板需要撑高卡片，等高裁切会让面板不可见 */}
       <div
-        className="flex h-full cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/60"
+        className="flex cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/60"
         role="button"
         tabIndex={0}
         aria-expanded={multi ? expanded : undefined}
@@ -245,6 +260,12 @@ export function AggregatedCard({
         </div>
       </div>
 
+      <div className="flex items-center justify-between gap-2 border-t border-line px-2.5 py-2">
+        <Link href={playUrl} prefetch={false} className="btn-primary btn-sm">{last && !last.completed ? '继续播放' : '直接播放'}</Link>
+        <button className="btn btn-sm text-muted hover:text-content" onClick={activate}>
+          {multi ? (expanded ? '收起来源' : '选择来源') : '影片详情'}
+        </button>
+      </div>
       {multi && expanded && (
         <div className="border-t border-line p-2.5 animate-fade-in">
           <div className="flex items-baseline justify-between gap-2 mb-1.5">

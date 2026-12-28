@@ -12,7 +12,11 @@ import { SearchHistoryDropdown, useSearchHistory } from './search-history';
 import { cn } from '@/lib/utils';
 
 /** 顶部导航：Logo、搜索框（首页外）、历史、设置 */
-export function Header({ showSearch = false }: { showSearch?: boolean }) {
+export function Header({ showSearch = false, setupTab, onCloseSetup }: {
+  showSearch?: boolean;
+  setupTab?: 'vod' | 'subs' | null;
+  onCloseSetup?: () => void;
+}) {
   const router = useRouter();
   const pathname = usePathname();
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -185,7 +189,10 @@ export function Header({ showSearch = false }: { showSearch?: boolean }) {
         )}
       </header>
 
-      <SourceManagerDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      <SourceManagerDrawer open={settingsOpen || !!setupTab} setupTab={setupTab} onClose={() => {
+        setSettingsOpen(false);
+        onCloseSetup?.();
+      }} />
       <HistoryPanel open={historyOpen} onClose={() => setHistoryOpen(false)} />
     </>
   );

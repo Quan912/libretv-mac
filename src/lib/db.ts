@@ -23,6 +23,7 @@ export interface HistoryEntry {
   pic?: string;
   episodeIndex: number;
   totalEpisodes: number;
+  completed?: boolean;
   playbackPosition: number;
   duration: number;
   timestamp: number;
@@ -107,39 +108,29 @@ export const MAX_SEARCH_HISTORY = 10;
 
 export async function upsertHistory(entry: Omit<HistoryEntry, 'id'>): Promise<void> {
   const id = `${entry.sourceKey}_${entry.vodId}`;
-  const existing = await db.history.get(id);
-  const merged: HistoryEntry = {
-    ...existing,
-    ...entry,
-    id,
-    playbackPosition: entry.playbackPosition > 10 ? entry.playbackPosition : existing?.playbackPosition ?? 0,
-    duration: entry.duration || existing?.duration || 0,
-    timestamp: Date.now(),
-  };
-  await db.history.put(merged);
-  // 淘汰最旧记录
-  const count = await db.history.count();
-  if (count > MAX_HISTORY) {
-    const oldest = await db.history.orderBy('timestamp').limit(count - MAX_HISTORY).toArray();
-    await db.history.bulkDelete(oldest.map((o) => o.id));
-  }
+  await db.transaction('rw', db.history, async () => {
+    const existing = await db.history.get(id);
+    const sameEpisode = existing?.episodeIndex === entry.episodeIndex;
+    await db.history.put({
+      ...entry,
+      id,
+      pic: entry.pic || existing?.pic,
+      totalEpisodes: entry.totalEpisodes || existing?.totalEpisodes || 0,
+      playbackPosition: entry.playbackPosition || (sameEpisode ? existing.playbackPosition : 0),
+      duration: entry.duration || (sameEpisode ? existing.duration : 0),
+      completed: entry.completed ?? (sameEpisode && existing.completed),
+      timestamp: Date.now(),
+    });
+    await trimHistory();
+  });
 }
 
-export async function updateHistoryProgress(
-  sourceKey: string,
-  vodId: string,
-  position: number,
-  duration: number
-): Promise<void> {
-  const id = `${sourceKey}_${vodId}`;
-  const existing = await db.history.get(id);
-  if (!existing) return;
-  if (Math.abs(existing.playbackPosition - position) < 2 && Math.abs(existing.duration - duration) < 2) return;
-  await db.history.update(id, {
-    playbackPosition: position,
-    duration,
-    timestamp: Date.now(),
-  });
+async function trimHistory(): Promise<void> {
+  const excess = await db.history.count() - MAX_HISTORY;
+  if (excess > 0) {
+    const oldest = await db.history.orderBy('timestamp').limit(excess).primaryKeys();
+    await db.history.bulkDelete(oldest);
+  }
 }
 
 export async function removeHistory(sourceKey: string, vodId: string): Promise<void> {
@@ -156,17 +147,27 @@ export function progressKeyOf(sourceKey: string, vodId: string, episodeIndex: nu
 }
 
 export async function saveProgress(sourceKey: string, vodId: string, episodeIndex: number, position: number, duration: number): Promise<void> {
-  if (!duration || position < 1) return;
-  await db.progress.put({
-    key: progressKeyOf(sourceKey, vodId, episodeIndex),
-    position,
-    duration,
-    updatedAt: Date.now(),
+  if (!Number.isFinite(duration) || duration <= 0 || !Number.isFinite(position) || position < 1) return;
+  const updatedAt = Date.now();
+  await db.transaction('rw', db.history, db.progress, async () => {
+    await db.progress.put({ key: progressKeyOf(sourceKey, vodId, episodeIndex), position, duration, updatedAt });
+    await db.history.where('id').equals(`${sourceKey}_${vodId}`)
+      .filter(row => row.episodeIndex === episodeIndex)
+      .modify({ playbackPosition: position, duration, completed: false, timestamp: updatedAt });
   });
 }
 
-export async function clearProgress(sourceKey: string, vodId: string, episodeIndex: number): Promise<void> {
-  await db.progress.delete(progressKeyOf(sourceKey, vodId, episodeIndex));
+export async function finishEpisode(sourceKey: string, vodId: string, episodeIndex: number): Promise<void> {
+  await db.transaction('rw', db.history, db.progress, async () => {
+    await db.progress.delete(progressKeyOf(sourceKey, vodId, episodeIndex));
+    await db.history.where('id').equals(`${sourceKey}_${vodId}`)
+      .filter(row => row.episodeIndex === episodeIndex)
+      .modify(row => {
+        row.completed = true;
+        row.playbackPosition = row.duration;
+        row.timestamp = Date.now();
+      });
+  });
 }
 
 export async function addSearchHistory(text: string): Promise<void> {
@@ -217,18 +218,21 @@ export async function clearLiveProbeResultsDb(): Promise<void> {
 export async function exportConfig(): Promise<string> {
   // 导出前 flush：把节流缓冲中的最新设置落盘，避免导出的是 800ms 前的旧快照
   flushPendingPersist();
-  const history = await db.history.toArray();
+  const [history, progress] = await db.transaction('r', db.history, db.progress, () =>
+    Promise.all([db.history.toArray(), db.progress.toArray()])
+  );
   const settings = localStorage.getItem(PERSIST_KEY);
 
   const data: Record<string, unknown> = {
     viewingHistory: JSON.stringify(history),
+    episodeProgress: JSON.stringify(progress),
   };
   if (settings) data[PERSIST_KEY] = settings;
 
   return JSON.stringify({
     name: 'LibreTV-Settings',
     time: Date.now().toString(),
-    cfgVer: '2.0.0',
+    cfgVer: '2.1.0',
     data,
   });
 }
@@ -241,34 +245,61 @@ export async function importConfig(content: string): Promise<void> {
   if (config.name !== 'LibreTV-Settings') throw new Error('配置文件格式不正确');
   const data = config.data || {};
 
-  if (typeof data[PERSIST_KEY] === 'string') {
-    // 关键：先 flush 节流缓冲中的旧状态再写导入配置，否则缓冲会在
-    // 之后 flush 时用导入前的旧状态覆盖刚写入的配置（导入静默丢失）
-    flushPendingPersist();
-    localStorage.setItem(PERSIST_KEY, data[PERSIST_KEY]);
+  const settings = data[PERSIST_KEY];
+  if (settings !== undefined) {
+    const state = typeof settings === 'string' && JSON.parse(settings)?.state;
+    if (!state || typeof state !== 'object' || Array.isArray(state)) throw new Error('备份中的设置格式不正确');
   }
 
-  if (typeof data['viewingHistory'] === 'string') {
-    // 兼容旧版历史结构（含全集 URL 列表），只迁移定位信息
-    const legacy = JSON.parse(data['viewingHistory']) as Record<string, unknown>[];
-    for (const item of legacy.slice(0, MAX_HISTORY)) {
-      const sourceKey = String(item.sourceCode || item.sourceName || '');
-      const vodId = String(item.vod_id || '');
-      const title = String(item.title || '未知视频');
-      if (!sourceKey || !vodId) continue;
-      const totalEpisodes = Array.isArray(item.episodes) ? item.episodes.length : 0;
-      await upsertHistory({
-        sourceKey,
-        vodId,
-        title,
-        episodeIndex: typeof item.episodeIndex === 'number' ? item.episodeIndex : 0,
-        totalEpisodes,
-        playbackPosition: typeof item.playbackPosition === 'number' ? item.playbackPosition : 0,
-        duration: typeof item.duration === 'number' ? item.duration : 0,
-        timestamp: typeof item.timestamp === 'number' ? item.timestamp : Date.now(),
-      });
+  const rows = (key: string): Record<string, unknown>[] => {
+    if (data[key] === undefined) return [];
+    const entries = JSON.parse(data[key]);
+    if (!Array.isArray(entries) || entries.some(row => !row || typeof row !== 'object')) {
+      throw new Error('备份中的观看记录格式不正确');
+    }
+    return entries;
+  };
+  const number = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0;
+  const history: HistoryEntry[] = [];
+  const progress: ProgressEntry[] = [];
+  for (const item of rows('viewingHistory')) {
+    const sourceKey = String(item.sourceKey || item.sourceCode || item.sourceName || '');
+    const vodId = String(item.vodId ?? item.vod_id ?? '');
+    if (!sourceKey || !vodId) continue;
+    const episodeIndex = Math.floor(number(item.episodeIndex));
+    const position = number(item.playbackPosition);
+    const duration = number(item.duration);
+    const timestamp = number(item.timestamp);
+    history.push({
+      id: `${sourceKey}_${vodId}`, sourceKey, vodId, episodeIndex, timestamp, duration,
+      title: String(item.title || '未知视频'),
+      totalEpisodes: Math.floor(number(item.totalEpisodes)) || (Array.isArray(item.episodes) ? item.episodes.length : 0),
+      playbackPosition: position,
+      sourceUrl: typeof item.sourceUrl === 'string' ? item.sourceUrl : undefined,
+      pic: typeof item.pic === 'string' ? item.pic : undefined,
+      completed: typeof item.completed === 'boolean' ? item.completed : undefined,
+    });
+    // 老备份只有最后观看一集的进度，可用它重建该集续播点。
+    if (data.episodeProgress === undefined && position > 0 && position < duration && !item.completed) {
+      progress.push({ key: progressKeyOf(sourceKey, vodId, episodeIndex), position, duration, updatedAt: timestamp });
     }
   }
+  for (const item of rows('episodeProgress')) {
+    if (typeof item.key !== 'string' || !item.key || !number(item.duration) || !number(item.position)) {
+      throw new Error('备份中的分集进度格式不正确');
+    }
+    progress.push({ key: item.key, position: number(item.position), duration: number(item.duration), updatedAt: number(item.updatedAt) });
+  }
+  flushPendingPersist();
+  await db.transaction('rw', db.history, db.progress, async () => {
+    await db.history.bulkPut(history);
+    const ended = history.filter(row => row.completed)
+      .map(row => progressKeyOf(row.sourceKey, row.vodId, row.episodeIndex));
+    await db.progress.bulkDelete(ended);
+    await db.progress.bulkPut(progress);
+    await trimHistory();
+    if (settings !== undefined) localStorage.setItem(PERSIST_KEY, settings);
+  });
 }
 
 export type { SourceConfig };

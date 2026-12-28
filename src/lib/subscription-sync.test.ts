@@ -20,6 +20,7 @@ import {
   applyEnvPresets,
   autoRefreshSubscriptions,
   canAutoRefresh,
+  syncSourceSubscription,
   DEFAULT_ENV_SUB_REFRESH_DAYS,
   isRefreshDue,
 } from './subscription-sync';
@@ -405,5 +406,33 @@ describe('applyEnvPresets · 用户订阅自动刷新的触发条件', () => {
     fetchSourceList.mockResolvedValue(payload);
     await applyEnvPresets(status(), { verified: true });
     expect(fetchSourceList).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('新订阅刷新周期', () => {
+  it('按选择的周期获取新清单，旧地址的故障记录不会封禁替换源', async () => {
+    fetchSourceList.mockResolvedValueOnce(payload);
+    await syncSourceSubscription(SUB_URL, 1);
+    const [old, kept] = useAppStore.getState().customAPIs;
+    const failed = { ok: false, permanent: true, failStreak: 3, timestamp: Date.now() };
+    useAppStore.setState({ sourceHealth: { [old.key]: failed, [kept.key]: failed } });
+    fetchSourceList.mockResolvedValueOnce({ ...payload, sources: [
+      { name: '新源', url: 'https://new.example/vod' }, payload.sources[1],
+    ].reverse() });
+    const sub = useAppStore.getState().subscriptions[0];
+    await autoRefreshSubscriptions(sub.lastSync! + 86400000);
+    const state = useAppStore.getState();
+    const [moved, fresh] = state.customAPIs;
+    expect(state.sourceHealth[moved.key]).toEqual(failed);
+    expect(state.sourceHealth[fresh.key]).toBeUndefined();
+    expect(state.selectedKeys).toContain(fresh.key);
+    expect(state.subscriptions[0].refreshDays).toBe(1);
+  });
+
+  it('重复添加同一订阅时保留原先的手动刷新设置', async () => {
+    fetchSourceList.mockResolvedValue(payload);
+    await syncSourceSubscription(SUB_URL);
+    await syncSourceSubscription(SUB_URL + '/', 1);
+    expect(useAppStore.getState().subscriptions[0].refreshDays).toBeUndefined();
   });
 });

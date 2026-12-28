@@ -14,6 +14,18 @@ const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 30_000;
 const WINDOW_MS = 24 * 60 * 60 * 1000;
 
+// 同一份节目单会被多条收藏频道同时请求，冷缓存时共享一次下载和解析。
+const loading = new Map<string, Promise<Map<string, EpgProgram[]>>>();
+
+async function loadSchedule(url: string, key: string) {
+  const res = await fetchUpstream(url, { timeoutMs: FETCH_TIMEOUT_MS, retries: 0, allowPrivate: true });
+  if (!res.ok) throw new Error(String(res.status));
+  const buf = Buffer.from(await res.arrayBuffer());
+  const schedule = parseXmltv(buf, WINDOW_MS);
+  setLiveCache(key, schedule, CACHE_TTL_MS, buf.byteLength * 2);
+  return schedule;
+}
+
 /**
  * 拉取并解析 XMLTV 节目单（支持 gzip）。
  * GET /api/live/epg?url=<xmltv>&channel=<tvgId>&force=1
@@ -38,14 +50,12 @@ export async function GET(req: Request) {
   let programMap: Map<string, EpgProgram[]> | undefined = force ? undefined : getLiveCache(key);
   if (!programMap) {
     try {
-      const res = await fetchUpstream(url, { timeoutMs: FETCH_TIMEOUT_MS, retries: 0, allowPrivate: true });
-      if (!res.ok) {
-        return jsonError(`节目单地址请求失败: ${res.status}`, 502);
+      let request = loading.get(key);
+      if (!request) {
+        request = loadSchedule(url, key).finally(() => loading.delete(key));
+        loading.set(key, request);
       }
-      // gzip 由 parseXmltv 内识别（fetch 对 .gz 不会自动解压）
-      const buf = Buffer.from(await res.arrayBuffer());
-      programMap = parseXmltv(buf, WINDOW_MS);
-      setLiveCache(key, programMap, CACHE_TTL_MS, buf.byteLength * 2);
+      programMap = await request;
     } catch (err) {
       return jsonError(`节目单地址请求失败: ${err instanceof Error ? err.message : '未知错误'}`, 502);
     }
