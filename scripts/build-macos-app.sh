@@ -46,6 +46,9 @@ chmod +x "$RESOURCES_DIR/node/bin/node"
 
 mkdir -p "$RESOURCES_DIR/app"
 rsync -a --delete "$ROOT_DIR/.next/standalone/" "$RESOURCES_DIR/app/"
+# Next 的 standalone 产物会把项目根目录的 .env 一起带出来，
+# 里面带着 PASSWORD —— 绝不能随应用分发到别人的电脑上，应用必须用用户自己的 config.env。
+rm -f "$RESOURCES_DIR/app/.env" "$RESOURCES_DIR/app/.env.local" "$RESOURCES_DIR/app/.env.production"
 mkdir -p "$RESOURCES_DIR/app/.next"
 rsync -a --delete "$ROOT_DIR/.next/static/" "$RESOURCES_DIR/app/.next/static/"
 rsync -a --delete "$ROOT_DIR/public/" "$RESOURCES_DIR/app/public/"

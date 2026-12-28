@@ -260,12 +260,22 @@ LibreTV.app/Contents/
 
 - 启动时自动挑选空闲端口（默认 8080，被占用则顺延），拉起内置服务端后就绪检测，
   然后在应用窗口内加载首页 —— **不弹浏览器**
-- 菜单：LibreTV（浏览器中打开 / 重新启动服务 / **复制局域网访问地址** / 打开配置文件夹 / 退出）、
-  编辑、视图（重新加载 / 前进后退 / 全屏）、窗口
+- 菜单：LibreTV（浏览器中打开 / 重新启动服务 / **复制局域网访问地址** / **复制访问密码** /
+  打开配置文件夹 / 退出）、编辑、视图（重新加载 / 前进后退 / 全屏）、窗口
 - 服务端监听 `0.0.0.0`，同一 Wi-Fi 下的手机、平板可直接用浏览器打开
   `http://<本机IP>:<端口>`（端口默认 8080，被占用时自动顺延）。
   菜单「复制局域网访问地址」会把当前实际地址复制到剪贴板，方便在手机上输入
-- 退出应用会按进程组结束服务端，不留残余进程
+- 退出应用会按进程组结束服务端，不留残余进程（收到 `SIGTERM` / `SIGINT` 也会一并清理）
+
+**首次启动自动生成访问密码**（每台电脑各自一份，不随应用分发）：
+
+- 没有 `config.env`、或里面没有 `PASSWORD` 时，应用会生成一个 4 位数字密码写进配置文件，
+  并复制到剪贴板；首次进入显示欢迎页，列出本机密码与局域网访问地址
+- 密码只存在于用户自己的 `~/Library/Application Support/LibreTV/config.env`，
+  **不会打进应用包** —— 打包脚本会剔除 Next standalone 产物里的 `.env`，
+  所以把 `LibreTV.app` 拷到别的 Mac，对方拿到的是属于那台电脑的密码，与你的无关
+- 应用用本机密码自动完成会话登录（HMAC 签名与服务端 `src/lib/auth.ts` 一致），
+  打开即用，不需要在应用里手输密码
 
 **访问密码与代理密钥**通过用户配置注入（不会打进应用包）：
 在 `~/Library/Application Support/LibreTV/config.env` 中写入 `KEY=VALUE`，例如：
@@ -273,10 +283,13 @@ LibreTV.app/Contents/
 ```
 PASSWORD=your-password
 PROXY_SECRET=your-secret
+# 首页推荐数据源：douban（豆瓣热门，默认）/ bangumi / hot-list
+DEFAULT_RECOMMEND_SOURCE=douban
 ```
 
 在应用菜单里点「打开配置文件夹」可直接定位到该目录，改完用「重新启动服务」生效。
-未配置 `PASSWORD` 时接口会返回 503（与 Docker 部署行为一致）。
+Docker 部署未配置 `PASSWORD` 时接口会返回 503（与 Docker 部署行为一致），
+桌面应用则会自动补一个 4 位密码，不会让应用卡在打不开的状态。
 
 > 应用以 ad-hoc 签名打包，未做 Apple 公证。首次打开若提示「无法验证开发者」，
 > 请右键 → 打开，或在终端执行 `xattr -dr com.apple.quarantine /Applications/LibreTV.app`。
