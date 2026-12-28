@@ -4,6 +4,9 @@
 #import <unistd.h>
 #import <sys/socket.h>
 #import <netinet/in.h>
+#import <ifaddrs.h>
+#import <net/if.h>
+#import <arpa/inet.h>
 
 /**
  * LibreTV 桌面壳（自包含版）。
@@ -398,6 +401,10 @@ static const NSTimeInterval kStartupTimeout = 90.0;
   restartItem.target = self;
   [appMenu addItem:restartItem];
 
+  NSMenuItem *lanItem = [[NSMenuItem alloc] initWithTitle:@"复制局域网访问地址" action:@selector(copyLanAddress:) keyEquivalent:@"l"];
+  lanItem.target = self;
+  [appMenu addItem:lanItem];
+
   NSMenuItem *configItem = [[NSMenuItem alloc] initWithTitle:@"打开配置文件夹" action:@selector(openConfigFolder:) keyEquivalent:@""];
   configItem.target = self;
   [appMenu addItem:configItem];
@@ -448,6 +455,44 @@ static const NSTimeInterval kStartupTimeout = 90.0;
 
 - (void)openInBrowser:(id)sender {
   [NSWorkspace.sharedWorkspace openURL:[self serverURL]];
+}
+
+/** 取本机局域网 IPv4（跳过回环与虚拟网卡，取第一个可用地址） */
+- (NSString *)lanIPv4Address {
+  struct ifaddrs *interfaces = NULL;
+  if (getifaddrs(&interfaces) != 0) return nil;
+  NSString *result = nil;
+  for (struct ifaddrs *cursor = interfaces; cursor != NULL; cursor = cursor->ifa_next) {
+    if (cursor->ifa_addr == NULL) continue;
+    if ((cursor->ifa_flags & IFF_UP) == 0) continue;
+    if ((cursor->ifa_flags & IFF_LOOPBACK) != 0) continue;
+    if (cursor->ifa_addr->sa_family != AF_INET) continue;
+    char buffer[INET_ADDRSTRLEN] = {0};
+    struct sockaddr_in *addr = (struct sockaddr_in *)cursor->ifa_addr;
+    if (inet_ntop(AF_INET, &addr->sin_addr, buffer, sizeof(buffer)) == NULL) continue;
+    NSString *name = [NSString stringWithUTF8String:cursor->ifa_name];
+    // 优先常见物理网卡
+    if ([name isEqualToString:@"en0"] || [name isEqualToString:@"en1"]) {
+      result = [NSString stringWithUTF8String:buffer];
+      break;
+    }
+    if (result == nil) result = [NSString stringWithUTF8String:buffer];
+  }
+  freeifaddrs(interfaces);
+  return result;
+}
+
+/** 局域网访问地址：手机 / 平板在同一 Wi-Fi 下直接用浏览器打开 */
+- (NSString *)lanAddress {
+  NSString *ip = [self lanIPv4Address];
+  if (ip.length == 0) return [self serverURL].absoluteString;
+  return [NSString stringWithFormat:@"http://%@:%ld", ip, (long)self.port];
+}
+
+- (void)copyLanAddress:(id)sender {
+  NSPasteboard *pasteboard = NSPasteboard.generalPasteboard;
+  [pasteboard clearContents];
+  [pasteboard setString:[self lanAddress] forType:NSPasteboardTypeString];
 }
 
 - (void)openConfigFolder:(id)sender {
