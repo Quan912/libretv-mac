@@ -21,7 +21,7 @@ static const NSInteger kPreferredPort = 8080;
 static const NSInteger kPortSearchCount = 20;
 static const NSTimeInterval kStartupTimeout = 90.0;
 
-@interface LibreTVAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate>
+@interface LibreTVAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate>
 @property(nonatomic, strong) NSTask *serverTask;
 @property(nonatomic, strong) NSFileHandle *logHandle;
 @property(nonatomic, strong) NSTimer *readinessTimer;
@@ -116,6 +116,9 @@ static const NSTimeInterval kStartupTimeout = 90.0;
 
   WKWebView *webView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 1280, 820) configuration:configuration];
   webView.navigationDelegate = self;
+  // macOS 的 WKWebView 没有内置文件选择面板：不设置 UIDelegate 并实现
+  // runOpenPanelWithParameters，<input type="file"> 在应用里点击会毫无反应。
+  webView.UIDelegate = self;
   webView.allowsBackForwardNavigationGestures = YES;
   self.webView = webView;
 
@@ -341,6 +344,41 @@ static const NSTimeInterval kStartupTimeout = 90.0;
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation
     withError:(NSError *)error {
   [self showErrorPage:@"页面加载失败" detail:error.localizedDescription];
+}
+
+#pragma mark - WKUIDelegate
+
+/**
+ * macOS 的 WKWebView 不会自动弹出文件选择面板，必须由应用自己接入 NSOpenPanel。
+ * 不实现这个方法时，页面里的 <input type="file"> 点击会静默失效（无报错、无面板）。
+ */
+- (void)webView:(WKWebView *)webView
+    runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters
+    initiatedByFrame:(WKFrameInfo *)frame
+    completionHandler:(void (^)(NSArray<NSURL *> * _Nullable))completionHandler {
+  NSOpenPanel *panel = [NSOpenPanel openPanel];
+  panel.canChooseFiles = YES;
+  panel.canChooseDirectories = NO;
+  panel.allowsMultipleSelection = parameters.allowsMultipleSelection;
+  panel.allowsOtherFileTypes = YES;
+  panel.prompt = @"选择";
+  // WKOpenPanelParameters 只暴露 allowsMultipleSelection / allowsDirectories，
+  // 不带 allowedContentTypes，因此这里不做类型过滤：文件是否合法交给应用侧校验。
+
+  __block NSArray<NSURL *> *chosen = nil;
+  void (^finish)(NSModalResponse) = ^(NSModalResponse response) {
+    // 用户取消时必须回调 nil，否则 WebView 的文件选择流程会卡死（后续点击都不再触发）
+    if (response == NSModalResponseOK) {
+      chosen = panel.URLs;
+    }
+    completionHandler(chosen);
+  };
+
+  if (self.window != nil) {
+    [panel beginSheetModalForWindow:self.window completionHandler:finish];
+  } else {
+    finish([panel runModal]);
+  }
 }
 
 #pragma mark - 菜单
