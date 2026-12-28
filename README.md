@@ -13,6 +13,24 @@ LibreTV Next.js 迁移版：免费在线视频聚合搜索与观看平台。基�
  <a href="https://trendshift.io/repositories/26551?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-26551" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/26551" alt="LibreSpark%2FLibreTV | Trendshift" width="250" height="55"/></a> <a href="https://trendshift.io/repositories/26551?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-26551" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/26551/weekly?language=JavaScript" alt="LibreSpark%2FLibreTV | Trendshift" width="250" height="55"/></a>
 </p>
 
+## 本仓库说明（Quan912 分支）
+
+本仓库是 [LibreSpark/LibreTV](https://github.com/LibreSpark/LibreTV) 的衍生版本。
+上游采用 **AGPL-3.0-or-later** 许可，本仓库同样以该许可发布，`LICENSE`
+与上游的版权声明完整保留，未作任何删改。
+
+在上游版本基础上，本仓库的改动如下：
+
+| 方向 | 内容 |
+| --- | --- |
+| macOS 桌面应用 | `macos/LibreTVLauncher.m` + `scripts/build-macos-app.sh`：打包为自包含的 `LibreTV.app`（WKWebView 独立窗口 + 内置官方 Node 运行时），不依赖本机 Node、不弹浏览器；首次启动自动生成本机访问密码并自动登录；菜单可复制局域网访问地址与访问密码 |
+| 播放器 | 自定义控制栏（常驻 / 锁定 / 空白 toggle）、进度条缩略图预览、防误触、音量增强 |
+| 依赖安全 | undici 6.21.1 → 6.29.2（SSRF 防护的连接层）、next 15.5.31、postcss 8.5.35、sharp 0.35.6 等 |
+| 容器 | Dockerfile 基于 `/api/status` 的 HEALTHCHECK |
+| 默认配置 | 首页推荐数据源默认豆瓣（`DEFAULT_RECOMMEND_SOURCE=douban`） |
+
+上游作者与版权归属不变；本仓库的改动同样以 AGPL-3.0-or-later 发布。
+
 ## 核心特性
 
 - **聚合搜索**：多采集站服务端并行搜索
