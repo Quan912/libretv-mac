@@ -29,4 +29,9 @@ COPY --from=builder /app/public ./public
 USER nextjs
 
 EXPOSE 8080
+
+# 容器健康检查：alpine 镜像无 curl/wget，直接用 node 内置 fetch 探活 /api/status
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:8080/api/status').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+
 CMD ["node", "server.js"]
