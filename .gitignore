@@ -14,3 +14,6 @@ LibreTV.app/
 .zcode/
 .codebuddy/
 generated-images/
+
+# 打包产物（DMG / ZIP）不入库，只走 GitHub Release 附件
+dist/

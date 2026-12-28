@@ -37,6 +37,8 @@ fi
 "$NODE_EXTRACTED/bin/node" --version
 
 echo "==> 3/7 组装应用包"
+# 上一次打包的包可能是只读的，先恢复可写才能删掉
+chmod -R u+w "$APP_DIR" 2>/dev/null || true
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
@@ -102,8 +104,15 @@ PLIST
 printf 'APPL????' > "$CONTENTS_DIR/PkgInfo"
 
 echo "==> 7/7 签名（ad-hoc）并清理隔离属性"
+# 运行时 Next 会往 .next/server/route-cache 写 ISR 缓存，这些文件会破坏签名封印，
+# 被打包分发后 Gatekeeper 会判定「已损坏，无法打开」—— 打包前先清干净
+rm -rf "$RESOURCES_DIR/app/.next/server/route-cache"
 codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1
 xattr -dr com.apple.quarantine "$APP_DIR" 2>/dev/null || true
+# 服务端资源目录设为只读：运行时无法再往包内写入，封印长期有效
+chmod -R a-w "$RESOURCES_DIR/app"
+# 签名自检：封印一旦被破坏就直接失败，避免把「已损坏」的包发出去
+codesign --verify --deep --strict "$APP_DIR"
 
 echo ""
 echo "已生成：$APP_DIR"

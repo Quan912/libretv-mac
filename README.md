@@ -261,7 +261,8 @@ npm run typecheck
 不依赖本机安装的 Node，也不依赖源码目录 —— 拷到别的 Mac 也能直接运行：
 
 ```bash
-./scripts/build-macos-app.sh
+./scripts/build-macos-app.sh          # 产出 LibreTV.app
+./scripts/build-macos-dmg.sh 1.0.0    # 产出 dist/LibreTV-1.0.0-arm64.dmg（可分发）
 ```
 
 打包产物 `LibreTV.app`（约 170MB）结构：
@@ -273,6 +274,12 @@ LibreTV.app/Contents/
     ├── node/bin/node        # 内置官方 Node 运行时（v22，与 Dockerfile 对齐）
     └── app/                 # Next.js standalone 产物（server.js + static + public）
 ```
+
+> **打包脚本会做签名自检。** Next 的 ISR 路由缓存会在运行时写进 app 包，
+> 破坏签名封印 —— 下载后系统就会判定「已损坏，无法打开」。
+> 因此脚本在签名前清空该缓存，签名后把 `Resources/app` 设为只读（运行时无法再写入），
+> 最后用 `codesign --verify --deep --strict` 硬校验，不通过直接失败。
+> 想分享已安装的 app，请重新跑一次打包脚本，别直接压缩 `/Applications` 里的副本。
 
 运行行为：
 
