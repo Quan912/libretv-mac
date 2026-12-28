@@ -1,84 +1,82 @@
 #import <Cocoa/Cocoa.h>
+#import <WebKit/WebKit.h>
 #import <signal.h>
 #import <unistd.h>
+#import <sys/socket.h>
+#import <netinet/in.h>
 
-@interface LibreTVAppDelegate : NSObject <NSApplicationDelegate>
+/**
+ * LibreTV 桌面壳（自包含版）。
+ *
+ * 与旧版启动器不同，这里不再依赖本机安装的 Node、也不依赖源码目录：
+ *   Contents/Resources/node/   —— 内置的官方 Node 运行时（bin/node + lib/libnode*.dylib）
+ *   Contents/Resources/app/    —— Next.js standalone 产物（server.js + .next/static + public）
+ *
+ * 启动流程：挑一个空闲端口 → 起内置 node 跑 server.js → 轮询 /api/status 就绪
+ *           → 在 WKWebView 窗口里加载首页。退出时按进程组终止服务端。
+ */
+
+static NSString *const kAppTitle = @"LibreTV";
+static const NSInteger kPreferredPort = 8080;
+static const NSInteger kPortSearchCount = 20;
+static const NSTimeInterval kStartupTimeout = 90.0;
+
+@interface LibreTVAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate>
 @property(nonatomic, strong) NSTask *serverTask;
 @property(nonatomic, strong) NSFileHandle *logHandle;
 @property(nonatomic, strong) NSTimer *readinessTimer;
 @property(nonatomic, strong) NSDate *startupDate;
-@property(nonatomic, assign) BOOL browserOpenedForLaunch;
+@property(nonatomic, strong) NSWindow *window;
+@property(nonatomic, strong) WKWebView *webView;
+@property(nonatomic, assign) NSInteger port;
 @property(nonatomic, assign) BOOL readinessRequestInFlight;
+@property(nonatomic, assign) BOOL shuttingDown;
 @end
 
 @implementation LibreTVAppDelegate
 
-- (NSURL *)projectDirectory {
-  return NSBundle.mainBundle.bundleURL.URLByDeletingLastPathComponent;
+#pragma mark - 资源定位
+
+- (NSURL *)resourcesDirectory {
+  return NSBundle.mainBundle.resourceURL;
+}
+
+- (NSURL *)bundledNodeURL {
+  return [[self resourcesDirectory] URLByAppendingPathComponent:@"node/bin/node"];
+}
+
+- (NSURL *)bundledAppDirectory {
+  return [[self resourcesDirectory] URLByAppendingPathComponent:@"app"];
 }
 
 - (NSURL *)serverURL {
-  return [NSURL URLWithString:@"http://127.0.0.1:8080"];
+  return [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%ld", (long)self.port]];
 }
 
-- (void)applicationDidFinishLaunching:(NSNotification *)notification {
-  [self configureMenu];
-  [self startServer];
+/** 用户运行时配置：~/Library/Application Support/LibreTV/config.env（KEY=VALUE，每行一条） */
+- (NSURL *)configURL {
+  NSURL *directory = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
+                                                           inDomains:NSUserDomainMask].firstObject;
+  directory = [directory URLByAppendingPathComponent:@"LibreTV" isDirectory:YES];
+  [NSFileManager.defaultManager createDirectoryAtURL:directory withIntermediateDirectories:YES attributes:nil error:nil];
+  return [directory URLByAppendingPathComponent:@"config.env"];
 }
 
-- (void)applicationWillTerminate:(NSNotification *)notification {
-  [self stopServer];
-}
-
-- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
-  [self openLibreTV:nil];
-  return NO;
-}
-
-- (void)configureMenu {
-  NSMenu *mainMenu = [[NSMenu alloc] initWithTitle:@"LibreTV"];
-  NSMenuItem *applicationItem = [[NSMenuItem alloc] initWithTitle:@"LibreTV" action:nil keyEquivalent:@""];
-  NSMenu *applicationMenu = [[NSMenu alloc] initWithTitle:@"LibreTV"];
-  [applicationMenu addItemWithTitle:@"打开 LibreTV" action:@selector(openLibreTV:) keyEquivalent:@"o"];
-  [applicationMenu addItemWithTitle:@"重新启动服务" action:@selector(restartServer:) keyEquivalent:@"r"];
-  [applicationMenu addItem:NSMenuItem.separatorItem];
-  [applicationMenu addItemWithTitle:@"退出 LibreTV" action:@selector(terminate:) keyEquivalent:@"q"];
-  applicationItem.submenu = applicationMenu;
-  [mainMenu addItem:applicationItem];
-  NSApp.mainMenu = mainMenu;
-}
-
-- (void)openLibreTV:(id)sender {
-  [NSWorkspace.sharedWorkspace openURL:self.serverURL];
-}
-
-- (void)restartServer:(id)sender {
-  [self stopServer];
-  [self startServer];
-}
-
-- (BOOL)isPortInUse {
-  NSTask *task = [[NSTask alloc] init];
-  task.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/lsof"];
-  task.arguments = @[ @"-nP", @"-iTCP:8080", @"-sTCP:LISTEN", @"-t" ];
-  NSPipe *pipe = [NSPipe pipe];
-  task.standardOutput = pipe;
-  task.standardError = [NSFileHandle fileHandleWithNullDevice];
-  @try {
-    [task launchAndReturnError:nil];
-    [task waitUntilExit];
-  } @catch (NSException *exception) {
-    return NO;
+- (NSDictionary<NSString *, NSString *> *)runtimeConfig {
+  NSMutableDictionary<NSString *, NSString *> *config = [NSMutableDictionary dictionary];
+  NSString *contents = [NSString stringWithContentsOfURL:[self configURL] encoding:NSUTF8StringEncoding error:nil];
+  if (contents == nil) return config;
+  NSArray<NSString *> *lines = [contents componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet];
+  for (NSString *rawLine in lines) {
+    NSString *line = [rawLine stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    if (line.length == 0 || [line hasPrefix:@"#"]) continue;
+    NSRange separator = [line rangeOfString:@"="];
+    if (separator.location == NSNotFound) continue;
+    NSString *key = [[line substringToIndex:separator.location] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    NSString *value = [[line substringFromIndex:separator.location + 1] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    if (key.length > 0) config[key] = value;
   }
-  NSData *output = [pipe.fileHandleForReading readDataToEndOfFile];
-  return output.length > 0;
-}
-
-- (NSString *)nodeExecutable {
-  for (NSString *candidate in @[ @"/opt/homebrew/bin/node", @"/usr/local/bin/node", @"/usr/bin/node" ]) {
-    if ([NSFileManager.defaultManager isExecutableFileAtPath:candidate]) return candidate;
-  }
-  return nil;
+  return config;
 }
 
 - (NSURL *)logURL {
@@ -88,46 +86,173 @@
   return [directory URLByAppendingPathComponent:@"server.log"];
 }
 
+#pragma mark - 生命周期
+
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+  [self configureMenu];
+  [self createWindow];
+  [self startServer];
+}
+
+- (void)applicationWillTerminate:(NSNotification *)notification {
+  self.shuttingDown = YES;
+  [self stopServer];
+}
+
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
+  return YES;
+}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
+  [self.window makeKeyAndOrderFront:nil];
+  return NO;
+}
+
+#pragma mark - 窗口
+
+- (void)createWindow {
+  WKWebViewConfiguration *configuration = [[WKWebViewConfiguration alloc] init];
+  configuration.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
+
+  WKWebView *webView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 1280, 820) configuration:configuration];
+  webView.navigationDelegate = self;
+  webView.allowsBackForwardNavigationGestures = YES;
+  self.webView = webView;
+
+  NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 1280, 820)
+                                                   styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                                              NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
+                                                     backing:NSBackingStoreBuffered
+                                                       defer:NO];
+  window.title = kAppTitle;
+  window.minSize = NSMakeSize(880, 560);
+  window.contentView = webView;
+  window.delegate = self;
+  window.tabbingMode = NSWindowTabbingModeDisallowed;
+  [window center];
+  [window setFrameAutosaveName:@"LibreTVMainWindow"];
+  [window makeKeyAndOrderFront:nil];
+  self.window = window;
+
+  [NSApp activateIgnoringOtherApps:YES];
+  [self showPlaceholder:@"正在启动 LibreTV 服务…"];
+}
+
+- (void)windowWillClose:(NSNotification *)notification {
+  [NSApp terminate:nil];
+}
+
+- (void)showPlaceholder:(NSString *)message {
+  NSString *html = [NSString stringWithFormat:
+      @"<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>"
+      @"html,body{height:100%%;margin:0;background:#0b101a;color:#e6edf3;"
+      @"font-family:-apple-system,BlinkMacSystemFont,\"Helvetica Neue\",sans-serif;"
+      @"display:flex;align-items:center;justify-content:center}"
+      @".box{text-align:center}"
+      @".spin{width:28px;height:28px;margin:0 auto 16px;border:3px solid #2a3344;"
+      @"border-top-color:#4c8bf5;border-radius:50%%;animation:s 1s linear infinite}"
+      @"@keyframes s{to{transform:rotate(360deg)}}"
+      @"p{font-size:14px;opacity:.75;margin:0}</style></head><body>"
+      @"<div class=\"box\"><div class=\"spin\"></div><p>%@</p></div>"
+      @"</body></html>", message];
+  [self.webView loadHTMLString:html baseURL:nil];
+}
+
+- (void)showErrorPage:(NSString *)title detail:(NSString *)detail {
+  NSString *html = [NSString stringWithFormat:
+      @"<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>"
+      @"html,body{height:100%%;margin:0;background:#0b101a;color:#e6edf3;"
+      @"font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;"
+      @"align-items:center;justify-content:center;text-align:center;padding:40px}"
+      @"h1{font-size:17px;margin:0 0 10px}p{font-size:13px;opacity:.7;margin:0;line-height:1.6}"
+      @"code{background:#1a2230;padding:2px 6px;border-radius:4px}</style></head><body>"
+      @"<div><h1>%@</h1><p>%@</p></div></body></html>", title, detail];
+  [self.webView loadHTMLString:html baseURL:nil];
+}
+
+#pragma mark - 服务端
+
+- (BOOL)isPortFree:(NSInteger)port {
+  int handle = socket(AF_INET, SOCK_STREAM, 0);
+  if (handle < 0) return NO;
+  struct sockaddr_in address;
+  memset(&address, 0, sizeof(address));
+  address.sin_family = AF_INET;
+  address.sin_port = htons((uint16_t)port);
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  int reuse = 1;
+  setsockopt(handle, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+  BOOL free = bind(handle, (struct sockaddr *)&address, sizeof(address)) == 0;
+  if (free) listen(handle, 1);
+  close(handle);
+  return free;
+}
+
+- (NSInteger)findAvailablePort {
+  for (NSInteger offset = 0; offset < kPortSearchCount; offset++) {
+    NSInteger candidate = kPreferredPort + offset;
+    if ([self isPortFree:candidate]) return candidate;
+  }
+  return kPreferredPort;
+}
+
 - (void)startServer {
-  if (self.serverTask.running) return;
-  if ([self isPortInUse]) {
-    [self showError:@"端口 8080 正被占用" detail:@"请先在终端停止旧的 LibreTV 服务，然后重新打开此应用。"];
+  NSURL *nodeURL = [self bundledNodeURL];
+  NSURL *appDirectory = [self bundledAppDirectory];
+  NSURL *serverScript = [appDirectory URLByAppendingPathComponent:@"server.js"];
+
+  if (![NSFileManager.defaultManager isExecutableFileAtPath:nodeURL.path]) {
+    [self showErrorPage:@"应用包不完整" detail:@"未找到内置的 Node 运行时，请重新打包 LibreTV.app。"];
+    [self showAlert:@"应用包不完整" detail:@"未找到内置的 Node 运行时（Resources/node/bin/node），请重新打包。"];
+    return;
+  }
+  if (![NSFileManager.defaultManager fileExistsAtPath:serverScript.path]) {
+    [self showErrorPage:@"应用包不完整" detail:@"未找到服务端产物（Resources/app/server.js），请重新打包。"];
+    [self showAlert:@"应用包不完整" detail:@"未找到服务端产物（Resources/app/server.js），请重新打包。"];
     return;
   }
 
-  NSString *nodePath = [self nodeExecutable];
-  NSURL *nextURL = [self.projectDirectory URLByAppendingPathComponent:@"node_modules/next/dist/bin/next"];
-  if (!nodePath) {
-    [self showError:@"未找到 Node.js" detail:@"请安装 Node.js 后再打开 LibreTV.app。"];
-    return;
-  }
-  if (![NSFileManager.defaultManager fileExistsAtPath:nextURL.path]) {
-    [self showError:@"未找到项目依赖" detail:@"请先在项目目录运行 npm install，然后重新打开 LibreTV.app。"];
-    return;
-  }
+  self.port = [self findAvailablePort];
 
-  NSURL *logURL = self.logURL;
+  NSURL *logURL = [self logURL];
   [NSFileManager.defaultManager createFileAtPath:logURL.path contents:nil attributes:nil];
   self.logHandle = [NSFileHandle fileHandleForWritingAtPath:logURL.path];
   [self.logHandle seekToEndOfFile];
 
   NSTask *task = [[NSTask alloc] init];
-  task.executableURL = [NSURL fileURLWithPath:nodePath];
-  task.currentDirectoryURL = self.projectDirectory;
-  task.arguments = @[ nextURL.path, @"dev", @"-p", @"8080", @"--hostname", @"0.0.0.0" ];
+  task.executableURL = nodeURL;
+  task.currentDirectoryURL = appDirectory;
+  task.arguments = @[ serverScript.path ];
+  NSMutableDictionary *environment = [NSProcessInfo.processInfo.environment mutableCopy];
+  environment[@"PORT"] = [NSString stringWithFormat:@"%ld", (long)self.port];
+  environment[@"HOSTNAME"] = @"0.0.0.0";
+  environment[@"NODE_ENV"] = @"production";
+  environment[@"NEXT_TELEMETRY_DISABLED"] = @"1";
+  // 用户配置优先（config.env 里的 PASSWORD / PROXY_SECRET 等覆盖默认值）
+  [self.runtimeConfig enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSString *value, BOOL *stop) {
+    environment[key] = value;
+  }];
+  task.environment = environment;
+
+  NSString *configuredPassword = environment[@"PASSWORD"];
+  if (configuredPassword.length == 0) {
+    [self showPlaceholder:@"未配置访问密码…"];
+  }
   task.standardOutput = self.logHandle;
   task.standardError = self.logHandle;
+
   __weak typeof(self) weakSelf = self;
   task.terminationHandler = ^(NSTask *completedTask) {
     dispatch_async(dispatch_get_main_queue(), ^{
       LibreTVAppDelegate *strongSelf = weakSelf;
+      if (strongSelf == nil || strongSelf.shuttingDown) return;
       if (strongSelf.serverTask != completedTask) return;
       [strongSelf.logHandle closeFile];
       strongSelf.logHandle = nil;
       strongSelf.serverTask = nil;
       [strongSelf.readinessTimer invalidate];
-      NSString *title = completedTask.terminationStatus == 0 ? @"LibreTV 服务已停止" : @"LibreTV 服务未能启动";
-      [strongSelf showError:title detail:@"请查看 ~/Library/Logs/LibreTV/server.log；常见原因是端口被占用或 Node.js 配置异常。"];
+      strongSelf.readinessTimer = nil;
+      [strongSelf showErrorPage:@"服务已停止" detail:@"LibreTV 服务意外退出，请查看 ~/Library/Logs/LibreTV/server.log。"];
     });
   };
 
@@ -135,49 +260,63 @@
   if (![task launchAndReturnError:&error]) {
     [self.logHandle closeFile];
     self.logHandle = nil;
-    [self showError:@"LibreTV 服务未能启动" detail:error.localizedDescription];
+    [self showErrorPage:@"服务未能启动" detail:error.localizedDescription];
+    [self showAlert:@"服务未能启动" detail:error.localizedDescription];
     return;
   }
   self.serverTask = task;
   self.startupDate = NSDate.date;
-  self.browserOpenedForLaunch = NO;
   self.readinessRequestInFlight = NO;
-  self.readinessTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(checkReadiness:) userInfo:nil repeats:YES];
+  self.readinessTimer = [NSTimer scheduledTimerWithTimeInterval:0.4
+                                                          target:self
+                                                        selector:@selector(checkReadiness:)
+                                                        userInfo:nil
+                                                         repeats:YES];
 }
 
 - (void)checkReadiness:(NSTimer *)timer {
   if (self.readinessRequestInFlight) return;
-  if (!self.serverTask.running) {
+  if (!self.serverTask.isRunning) {
     [timer invalidate];
+    self.readinessTimer = nil;
     return;
   }
-  if (-[self.startupDate timeIntervalSinceNow] > 45) {
+  if (-self.startupDate.timeIntervalSinceNow > kStartupTimeout) {
     [timer invalidate];
-    [self showError:@"LibreTV 启动超时" detail:@"请查看 ~/Library/Logs/LibreTV/server.log。"];
+    self.readinessTimer = nil;
+    [self showErrorPage:@"启动超时" detail:@"LibreTV 服务在 90 秒内没有就绪，请查看 ~/Library/Logs/LibreTV/server.log。"];
     return;
   }
+
   self.readinessRequestInFlight = YES;
-  NSURLSessionDataTask *request = [NSURLSession.sharedSession dataTaskWithURL:self.serverURL completionHandler:^(__unused NSData *data, NSURLResponse *response, __unused NSError *error) {
+  NSURL *statusURL = [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%ld/api/status", (long)self.port]];
+  NSURLSessionDataTask *request = [NSURLSession.sharedSession dataTaskWithURL:statusURL
+      completionHandler:^(__unused NSData *data, NSURLResponse *response, __unused NSError *error) {
     dispatch_async(dispatch_get_main_queue(), ^{
       if (self.readinessTimer != timer) return;
       self.readinessRequestInFlight = NO;
       if (![(NSHTTPURLResponse *)response isKindOfClass:NSHTTPURLResponse.class]) return;
-      if (self.browserOpenedForLaunch) return;
-      self.browserOpenedForLaunch = YES;
+      if (((NSHTTPURLResponse *)response).statusCode != 200) return;
       [timer invalidate];
-      [self openLibreTV:nil];
+      self.readinessTimer = nil;
+      [self loadHomePage];
     });
   }];
   [request resume];
+}
+
+- (void)loadHomePage {
+  [self.webView loadRequest:[NSURLRequest requestWithURL:[self serverURL]]];
 }
 
 - (void)stopServer {
   [self.readinessTimer invalidate];
   self.readinessTimer = nil;
   self.readinessRequestInFlight = NO;
+
   NSTask *task = self.serverTask;
   self.serverTask = nil;
-  if (task.running) {
+  if (task.isRunning) {
     pid_t pid = task.processIdentifier;
     // NSTask 在独立进程组中运行 Next，监听端口的是它派生的 worker。
     BOOL ownGroup = getpgid(pid) == pid;
@@ -187,11 +326,114 @@
     if (kill(target, 0) == 0) kill(target, SIGKILL);
     [task waitUntilExit];
   }
-  [self.logHandle closeFile];
-  self.logHandle = nil;
+  if (self.logHandle != nil) {
+    [self.logHandle closeFile];
+    self.logHandle = nil;
+  }
 }
 
-- (void)showError:(NSString *)title detail:(NSString *)detail {
+#pragma mark - WKNavigationDelegate
+
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+  if (webView.title.length > 0) self.window.title = webView.title;
+}
+
+- (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation
+    withError:(NSError *)error {
+  [self showErrorPage:@"页面加载失败" detail:error.localizedDescription];
+}
+
+#pragma mark - 菜单
+
+- (void)configureMenu {
+  NSMenu *mainMenu = [[NSMenu alloc] initWithTitle:kAppTitle];
+
+  // 应用菜单
+  NSMenuItem *appItem = [[NSMenuItem alloc] initWithTitle:kAppTitle action:nil keyEquivalent:@""];
+  NSMenu *appMenu = [[NSMenu alloc] initWithTitle:kAppTitle];
+  [appMenu addItemWithTitle:@"在浏览器中打开" action:@selector(openInBrowser:) keyEquivalent:@"b"];
+  [appMenu addItemWithTitle:@"重新启动服务" action:@selector(restartServer:) keyEquivalent:@"R"];
+  [appMenu addItemWithTitle:@"打开配置文件夹" action:@selector(openConfigFolder:) keyEquivalent:@""];
+  [appMenu addItem:NSMenuItem.separatorItem];
+  [appMenu addItem:NSMenuItem.separatorItem];
+  [appMenu addItemWithTitle:[NSString stringWithFormat:@"退出 %@", kAppTitle] action:@selector(terminate:) keyEquivalent:@"q"];
+  appItem.submenu = appMenu;
+  [mainMenu addItem:appItem];
+
+  // 编辑菜单（WKWebView 里的文本框必须依赖这些项才能剪切/复制/粘贴）
+  NSMenuItem *editItem = [[NSMenuItem alloc] initWithTitle:@"编辑" action:nil keyEquivalent:@""];
+  NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"编辑"];
+  [editMenu addItemWithTitle:@"撤销" action:@selector(undo:) keyEquivalent:@"z"];
+  [editMenu addItemWithTitle:@"重做" action:@selector(redo:) keyEquivalent:@"Z"];
+  [editMenu addItem:NSMenuItem.separatorItem];
+  [editMenu addItemWithTitle:@"剪切" action:@selector(cut:) keyEquivalent:@"x"];
+  [editMenu addItemWithTitle:@"复制" action:@selector(copy:) keyEquivalent:@"c"];
+  [editMenu addItemWithTitle:@"粘贴" action:@selector(paste:) keyEquivalent:@"v"];
+  [editMenu addItemWithTitle:@"全选" action:@selector(selectAll:) keyEquivalent:@"a"];
+  editItem.submenu = editMenu;
+  [mainMenu addItem:editItem];
+
+  // 视图菜单
+  NSMenuItem *viewItem = [[NSMenuItem alloc] initWithTitle:@"视图" action:nil keyEquivalent:@""];
+  NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"视图"];
+  [viewMenu addItemWithTitle:@"重新加载页面" action:@selector(reloadPage:) keyEquivalent:@"r"];
+  [viewMenu addItemWithTitle:@"后退" action:@selector(goBack:) keyEquivalent:@"["];
+  [viewMenu addItemWithTitle:@"前进" action:@selector(goForward:) keyEquivalent:@"]"];
+  [viewMenu addItem:NSMenuItem.separatorItem];
+  [viewMenu addItemWithTitle:@"实际大小" action:@selector(zoomPage:) keyEquivalent:@"0"];
+  [viewMenu addItemWithTitle:@"进入全屏幕" action:@selector(toggleFullScreen:) keyEquivalent:@"f"];
+  viewItem.submenu = viewMenu;
+  [mainMenu addItem:viewItem];
+
+  // 窗口菜单
+  NSMenuItem *windowItem = [[NSMenuItem alloc] initWithTitle:@"窗口" action:nil keyEquivalent:@""];
+  NSMenu *windowMenu = [[NSMenu alloc] initWithTitle:@"窗口"];
+  [windowMenu addItemWithTitle:@"最小化" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+  [windowMenu addItemWithTitle:@"缩放" action:@selector(performZoom:) keyEquivalent:@""];
+  [windowMenu addItem:NSMenuItem.separatorItem];
+  [windowMenu addItemWithTitle:@"前置全部窗口" action:@selector(arrangeInFront:) keyEquivalent:@""];
+  windowItem.submenu = windowMenu;
+  [mainMenu addItem:windowItem];
+
+  NSApp.mainMenu = mainMenu;
+  NSApp.windowsMenu = windowMenu;
+}
+
+- (void)openInBrowser:(id)sender {
+  [NSWorkspace.sharedWorkspace openURL:[self serverURL]];
+}
+
+- (void)openConfigFolder:(id)sender {
+  [NSWorkspace.sharedWorkspace openURL:[self configURL].URLByDeletingLastPathComponent];
+}
+
+- (void)restartServer:(id)sender {
+  [self stopServer];
+  [self showPlaceholder:@"正在重启 LibreTV 服务…"];
+  [self startServer];
+}
+
+- (void)reloadPage:(id)sender {
+  [self.webView reload];
+}
+
+- (void)goBack:(id)sender {
+  [self.webView goBack];
+}
+
+- (void)goForward:(id)sender {
+  [self.webView goForward];
+}
+
+- (void)zoomPage:(id)sender {
+  self.webView.pageZoom = 1.0;
+}
+
+- (void)toggleFullScreen:(id)sender {
+  [self.window toggleFullScreen:nil];
+}
+
+- (void)showAlert:(NSString *)title detail:(NSString *)detail {
   NSAlert *alert = [[NSAlert alloc] init];
   alert.messageText = title;
   alert.informativeText = detail;

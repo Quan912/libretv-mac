@@ -237,15 +237,47 @@ npm test                            # 核心库单元测试（cms-parser / m3u8 
 npm run typecheck
 ```
 
-### macOS 一键启动
+### macOS 桌面应用（独立窗口 · 自包含）
 
-在 macOS 上可将项目做成不显示终端的本地应用：
+在 macOS 上可打包成一个不显示终端的独立应用，界面在应用自己的窗口里（WKWebView），
+不依赖本机安装的 Node，也不依赖源码目录 —— 拷到别的 Mac 也能直接运行：
 
 ```bash
 ./scripts/build-macos-app.sh
 ```
 
-随后双击项目根目录的 `LibreTV.app`：它会在后台以开发模式启动服务、自动打开浏览器，并监听局域网地址 `0.0.0.0:8080`，方便同一 Wi-Fi 下的手机访问。从 Dock 图标的菜单中选择「退出」会同时停止本次启动的服务。应用需保留在项目根目录；首次使用前仍需运行一次 `npm install`。
+打包产物 `LibreTV.app`（约 170MB）结构：
+
+```
+LibreTV.app/Contents/
+├── MacOS/LibreTV            # 原生壳：WKWebView 窗口 + 服务进程管理
+└── Resources/
+    ├── node/bin/node        # 内置官方 Node 运行时（v22，与 Dockerfile 对齐）
+    └── app/                 # Next.js standalone 产物（server.js + static + public）
+```
+
+运行行为：
+
+- 启动时自动挑选空闲端口（默认 8080，被占用则顺延），拉起内置服务端后就绪检测，
+  然后在应用窗口内加载首页 —— **不弹浏览器**
+- 菜单：LibreTV（浏览器中打开 / 重新启动服务 / 打开配置文件夹 / 退出）、
+  编辑、视图（重新加载 / 前进后退 / 全屏）、窗口
+- 服务端监听 `0.0.0.0`，同一 Wi-Fi 下的手机可用 `http://<本机IP>:8080` 访问
+- 退出应用会按进程组结束服务端，不留残余进程
+
+**访问密码与代理密钥**通过用户配置注入（不会打进应用包）：
+在 `~/Library/Application Support/LibreTV/config.env` 中写入 `KEY=VALUE`，例如：
+
+```
+PASSWORD=your-password
+PROXY_SECRET=your-secret
+```
+
+在应用菜单里点「打开配置文件夹」可直接定位到该目录，改完用「重新启动服务」生效。
+未配置 `PASSWORD` 时接口会返回 503（与 Docker 部署行为一致）。
+
+> 应用以 ad-hoc 签名打包，未做 Apple 公证。首次打开若提示「无法验证开发者」，
+> 请右键 → 打开，或在终端执行 `xattr -dr com.apple.quarantine /Applications/LibreTV.app`。
 
 测试范围、发布流程与文档结构见 [开发文档](https://libretv.is-an.org/wiki/Development.html)。
 
